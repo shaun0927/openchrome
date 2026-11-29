@@ -14,7 +14,8 @@ import { ProfileManager } from './profile-manager';
 import { detectRunningChromes } from './process-detector';
 import { killProcessTree } from './pid-manager';
 import { defaultUserDataDir } from './auto-connect';
-import { pinAttachUserDataDir } from './auto-connect-state';
+import { getPinnedAttachUserDataDir, pinAttachUserDataDir } from './auto-connect-state';
+import { getGlobalConfig } from '../config/global';
 import { probeDebugPort } from './launcher-debug-port';
 import {
   readDevToolsActivePort,
@@ -67,7 +68,10 @@ interface RunningProfileChrome {
  * any HTTP answer (or a WebSocket-only listener) counts as alive.
  */
 async function findDebuggableEverydayChrome(): Promise<RunningProfileChrome | null> {
-  const dir = defaultUserDataDir();
+  // `--browser <user|dir>` pins the attached browser's user-data dir on the
+  // primary port; prefer it over the platform default so a non-default dir or
+  // another Chrome channel routes profiles into the same attached browser.
+  const dir = getPinnedAttachUserDataDir(getGlobalConfig().port) ?? defaultUserDataDir();
   if (!dir) return null;
   const port = readDevToolsActivePort(dir);
   if (!port) return null;
@@ -243,7 +247,7 @@ export class ChromePool {
     // 0. Only a directory listed in Chrome's Local State is accepted — it ends
     //    up in --profile-directory of a spawned or singleton-forwarded Chrome.
     const profileManager = new ProfileManager();
-    const knownProfiles = profileManager.listProfiles();
+    const knownProfiles = profileManager.listProfiles(getPinnedAttachUserDataDir(getGlobalConfig().port) ?? undefined);
     const profileExists = knownProfiles.some(p => p.directory === profileDirectory);
     if (!profileExists) {
       const available = knownProfiles.map(p => `"${p.directory}" (${p.name})`).join(', ');

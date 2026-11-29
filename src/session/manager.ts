@@ -921,15 +921,25 @@ export class SessionManager {
         workerProfileDirectory = options.profileDirectory;
         workerProfileHostUserDataDir = poolInstance.hostUserDataDir;
 
-        const workerCdpClient = this.cdpFactory.getOrCreate(workerPort, {
-          autoLaunch: getGlobalConfig().autoLaunch,
-        });
-        this.bindTargetLifecycle(workerCdpClient);
-        if (!workerCdpClient.isConnected()) {
-          await workerCdpClient.connect();
-        }
+        if (poolInstance.hostUserDataDir && workerPort === this.cdpClient.getPort()) {
+          // The profile lives in the browser the primary client is attached to.
+          // A second CDP connection to the same Chrome would only make the user
+          // approve "Allow remote debugging?" again — reuse the primary client.
+          if (!this.cdpClient.isConnected()) {
+            await this.cdpClient.connect();
+          }
+          console.error(`[SessionManager] Worker ${workerId} assigned to profile "${options.profileDirectory}" in the attached browser (port ${workerPort})`);
+        } else {
+          const workerCdpClient = this.cdpFactory.getOrCreate(workerPort, {
+            autoLaunch: getGlobalConfig().autoLaunch,
+          });
+          this.bindTargetLifecycle(workerCdpClient);
+          if (!workerCdpClient.isConnected()) {
+            await workerCdpClient.connect();
+          }
 
-        console.error(`[SessionManager] Worker ${workerId} assigned to profile "${options.profileDirectory}" on port ${workerPort}`);
+          console.error(`[SessionManager] Worker ${workerId} assigned to profile "${options.profileDirectory}" on port ${workerPort}`);
+        }
       } catch (err) {
         console.error(`[SessionManager] Profile acquisition failed for "${options.profileDirectory}":`, err);
         throw err; // Propagate — caller explicitly requested a profile
@@ -1218,6 +1228,17 @@ export class SessionManager {
       assertValidContextName(isolatedContext);
     }
     const useNamedContext = !!isolatedContext && isolatedContext !== DEFAULT_CONTEXT_NAME;
+
+    // In an attached multi-profile browser a plain tab goes to whichever
+    // profile window the user touched last. `--profile-directory` pins the
+    // default instead, so every unqualified tab of this server opens there.
+    if (!profileDirectory && !workerId && !useNamedContext) {
+      const pinnedProfile = getGlobalConfig().profileDirectory;
+      if (pinnedProfile && this.cdpClient.getChromeLifecycleMode() === 'attach') {
+        profileDirectory = pinnedProfile;
+        workerId = `profile:${pinnedProfile}`;
+      }
+    }
 
     const worker = await this.getOrCreateWorker(sessionId, workerId, {
       profileDirectory,
