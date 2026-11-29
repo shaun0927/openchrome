@@ -29,6 +29,7 @@ import { getRefIdManager } from '../core/perception/ref-id-manager';
 import { smartGoto } from '../core/page/smart-goto';
 import { DEFAULT_NAVIGATION_TIMEOUT_MS, DEFAULT_MAX_TARGETS_PER_WORKER, DEFAULT_MEMORY_PRESSURE_THRESHOLD, DEFAULT_CREATE_TARGET_TIMEOUT_MS, DEFAULT_COOKIE_CONTEXT_TIMEOUT_MS, DEFAULT_WATCHDOG_INTERVAL_MS } from '../config/defaults';
 import * as os from 'os';
+import { getAvailableMemoryBytes } from '../utils/available-memory';
 import { BrowserRouter } from '../router';
 import { BrowserBackend, HybridConfig, RouteReason } from '../types/browser-backend';
 import { StorageStateManager } from '../storage-state';
@@ -455,10 +456,12 @@ export class SessionManager {
         }
         this.lastCleanupTime = Date.now();
 
-        // Memory pressure monitoring: aggressive cleanup when free RAM is low
-        const freeMemory = os.freemem();
+        // Memory pressure monitoring: aggressive cleanup when available RAM is low.
+        // Not os.freemem(): on macOS it excludes reclaimable cache and is
+        // almost always below the threshold (see utils/available-memory).
+        const freeMemory = await getAvailableMemoryBytes();
         if (freeMemory < this.config.memoryPressureThreshold) {
-          console.error(`[SessionManager] Memory pressure detected: ${Math.round(freeMemory / 1024 / 1024)}MB free (threshold: ${Math.round(this.config.memoryPressureThreshold / 1024 / 1024)}MB)`);
+          console.error(`[SessionManager] Memory pressure detected: ${Math.round(freeMemory / 1024 / 1024)}MB available (threshold: ${Math.round(this.config.memoryPressureThreshold / 1024 / 1024)}MB)`);
           const aggressiveTTL = 5 * 60 * 1000; // 5-minute TTL instead of normal 30-minute
           const aggressiveDeleted = await this.cleanupInactiveSessions(aggressiveTTL, { force: true });
           if (aggressiveDeleted.length > 0) {
