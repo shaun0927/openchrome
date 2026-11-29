@@ -97,8 +97,10 @@ The host exits on its own when:
 
 - Chrome is gone for ~30 s after a disconnect, or came back on a different
   DevTools port (sessions reconnect to a fresh host);
-- no session has talked to it for 15 min (`--idle-timeout` /
-  `OPENCHROME_IDLE_TIMEOUT_MS` override).
+- no session has talked to it for 15 min and no client is attached
+  (`--idle-timeout` / `OPENCHROME_IDLE_TIMEOUT_MS` override). A bridge keeps
+  an SSE stream open for as long as its MCP session lives, so an idle Claude
+  session that is still open keeps its host alive.
 
 `oc_get_connection_info host=openchrome` reports `mode: "browser-host"`, the
 browser spec, user-data dir, DevTools port and the default profile.

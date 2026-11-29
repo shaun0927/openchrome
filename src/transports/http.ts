@@ -678,6 +678,15 @@ export class HTTPTransport implements MCPTransport {
   }
 
   /**
+   * Clients holding an open SSE stream right now. A stdio bridge attached to a
+   * shared browser host keeps one open for as long as its MCP session lives,
+   * so this is the host's "someone is still using me" signal.
+   */
+  get connectedClientCount(): number {
+    return this.sseConnections.length;
+  }
+
+  /**
    * GET /health - basic health check
    */
   private handleHealth(res: http.ServerResponse): void {

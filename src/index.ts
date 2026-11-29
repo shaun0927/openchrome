@@ -1500,7 +1500,10 @@ program
       idleTimeout = installIdleTimeout({
         windowMs: idleTimeoutMs,
         idleState,
-        sessionCountFn: () => sessionManager.sessionCount,
+        // An attached client counts even when its browser sessions were
+        // reaped (session TTL, memory pressure): exiting under it would leave
+        // the client's workspace handles pointing at a dead process.
+        sessionCountFn: () => sessionManager.sessionCount + (httpTransport?.connectedClientCount ?? 0),
         exitFn: () => {
           // Route through enhancedShutdown so the reentrancy guard and the
           // normal teardown sequence both apply. The shutdown awaits
