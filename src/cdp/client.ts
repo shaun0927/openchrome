@@ -8,6 +8,7 @@ import { randomUUID } from 'crypto';
 import puppeteer, { Browser, BrowserContext, Page, Target, CDPSession } from 'puppeteer-core';
 import { getChromeLauncher } from '../chrome/launcher';
 import { getPinnedAttachUserDataDir } from '../chrome/auto-connect-state';
+import { activateUserChromeForConsent, resolveUserBrowserLocation } from '../chrome/browser-target';
 import { findChromePath } from '../chrome/launcher-chrome-paths';
 import { defaultUserDataDir, pathsEqual } from '../chrome/auto-connect';
 import { trackHostProfileTab, untrackHostProfileTab } from '../chrome/host-profile-tabs';
@@ -120,6 +121,27 @@ const clientsByBrowser = new WeakMap<Browser, CDPClient>();
 /** Record `client` as the owner of `browser` (exported for tests). */
 export function registerClientBrowser(browser: Browser, client: CDPClient): void {
   clientsByBrowser.set(browser, client);
+}
+
+/**
+ * Puppeteer rejects a failed WebSocket handshake with the `ws` ErrorEvent
+ * itself, which stringifies to "[object Object]"; dig out the message.
+ */
+function describeConnectFailure(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === 'object') {
+    const event = err as { message?: unknown; error?: { message?: unknown } };
+    if (typeof event.message === 'string' && event.message) return event.message;
+    if (typeof event.error?.message === 'string') return event.error.message;
+    try { return JSON.stringify(err); } catch { /* fall through */ }
+  }
+  return String(err);
+}
+
+/** The CDP browserContextId behind a Puppeteer target, when it exposes it. */
+function browserContextIdOf(target: Target): string | undefined {
+  const info = (target as unknown as { _getTargetInfo?: () => { browserContextId?: string } })._getTargetInfo?.();
+  return typeof info?.browserContextId === 'string' ? info.browserContextId : undefined;
 }
 
 export class CDPClient {
@@ -827,9 +849,18 @@ export class CDPClient {
         : connectTimeoutMs;
       if (awaitsConsent) {
         console.error(
-          `[CDPClient] Connecting to your Chrome on port ${this.port} — click "Allow" in its ` +
+          `[CDPClient] Connecting to your Chrome on port ${this.port} (${instance.wsEndpoint}) — click "Allow" in its ` +
             `"Allow remote debugging?" dialog (waiting up to ${Math.round(wsTimeoutMs / 1000)}s).`,
         );
+        if (attempt === 1) {
+          // The dialog opens inside Chrome; bring Chrome forward so it is seen.
+          const pinnedDir = getPinnedAttachUserDataDir(this.port);
+          if (pinnedDir) {
+            await activateUserChromeForConsent(
+              resolveUserBrowserLocation({ kind: 'user-data-dir', userDataDir: pinnedDir })!,
+            ).catch(() => {});
+          }
+        }
       }
 
       try {
@@ -880,7 +911,7 @@ export class CDPClient {
           this.browser.disconnect().catch(() => {});
           this.browser = null;
         }
-        lastError = err instanceof Error ? err : new Error(String(err));
+        lastError = err instanceof Error ? err : new Error(describeConnectFailure(err));
 
         if (budgetDriven) {
           // If the budget can't fit another meaningful attempt, surface it as
@@ -1875,6 +1906,26 @@ export class CDPClient {
    */
   async createProfilePage(userDataDir: string, profileDirectory: string, url?: string): Promise<Page> {
     const browser = this.getBrowser();
+
+    // Every profile window is its own browser context. Once the marker tab
+    // has revealed a profile's context id, later tabs are created directly in
+    // it — no process-singleton round trip, no flashing data: tab.
+    const knownContextId = this.profileContextIds.get(profileDirectory);
+    if (knownContextId) {
+      const page = await this.createPageInBrowserContextId(knownContextId).catch((err) => {
+        console.error(`[CDPClient] Cached context for profile "${profileDirectory}" is gone (${err instanceof Error ? err.message : String(err)}); reopening through Chrome.`);
+        return null;
+      });
+      if (page) {
+        const targetId = getTargetId(page.target());
+        console.error(`[CDPClient] Opened tab ${targetId} in profile "${profileDirectory}" (known context)`);
+        trackHostProfileTab(targetId, () => page.close());
+        page.once('close', () => untrackHostProfileTab(targetId));
+        return this.prepareNewPage(page, url, { setViewport: false });
+      }
+      this.profileContextIds.delete(profileDirectory);
+    }
+
     const chromePath = findChromePath();
     if (!chromePath) {
       throw new Error(`Chrome executable not found; cannot open a tab for profile "${profileDirectory}"`);
@@ -1904,11 +1955,39 @@ export class CDPClient {
     const page = await target.page();
     if (!page) throw new Error(`Opened tab for profile "${profileDirectory}" is not a page`);
     const targetId = getTargetId(target);
+    const contextId = browserContextIdOf(target);
+    if (contextId) this.profileContextIds.set(profileDirectory, contextId);
     console.error(`[CDPClient] Opened tab ${targetId} in profile "${profileDirectory}"`);
     trackHostProfileTab(targetId, () => page.close());
     page.once('close', () => untrackHostProfileTab(targetId));
     // The window is the user's own; leave its size alone.
     return this.prepareNewPage(page, url, { setViewport: false });
+  }
+
+  /** Browser context id per host profile, learned from `createProfilePage`. */
+  private readonly profileContextIds = new Map<string, string>();
+
+  /**
+   * Create a page inside a browser context Puppeteer does not model (a profile
+   * window of the user's Chrome) by issuing Target.createTarget ourselves.
+   */
+  private async createPageInBrowserContextId(browserContextId: string): Promise<Page> {
+    const browser = this.getBrowser();
+    const session = await browser.target().createCDPSession();
+    let targetId: string;
+    try {
+      const created = await session.send('Target.createTarget', { url: 'about:blank', browserContextId }) as { targetId: string };
+      targetId = created.targetId;
+    } finally {
+      await session.detach().catch(() => {});
+    }
+    const target = await browser.waitForTarget(
+      (candidate) => getTargetId(candidate) === targetId,
+      { timeout: DEFAULT_NEW_PAGE_TIMEOUT_MS },
+    );
+    const page = await target.page();
+    if (!page) throw new Error(`Target ${targetId} is not a page`);
+    return page;
   }
 
   private async prepareNewPage(page: Page, url: string | undefined, options: { setViewport: boolean }): Promise<Page> {
