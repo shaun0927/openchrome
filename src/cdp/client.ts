@@ -456,6 +456,12 @@ export class CDPClient {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     let lastHeartbeatTime = Date.now();
+    const tickMs = this.getEffectiveHeartbeatInterval();
+    // A gap is only suspicious relative to the interval this timer actually
+    // ticks at. Idle mode ticks every max(3x base, 15s), so measuring against
+    // the base interval flagged every ordinary idle tick as a sleep/wake and
+    // tore down a healthy connection. Faster modes keep the base-derived floor.
+    const sleepGapMs = Math.max(tickMs, this.heartbeatIntervalMs) * 3;
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
       const elapsed = now - lastHeartbeatTime;
@@ -463,14 +469,14 @@ export class CDPClient {
 
       // Clock jump detection: if elapsed >> heartbeat interval, system likely slept/woke.
       // Immediately force reconnect instead of waiting for 2× probe failure (35-40s).
-      if (elapsed > this.heartbeatIntervalMs * 3) {
+      if (elapsed > sleepGapMs) {
         // Guard: skip if reconnect is already in progress (prevents concurrent forceReconnect calls)
         if (this.connectionState === 'reconnecting' || this.connectionState === 'connecting') {
           return;
         }
         // Stop heartbeat to prevent further ticks during the reconnect attempt
         this.stopHeartbeat();
-        console.error(`[CDPClient] Sleep/wake detected (${elapsed}ms gap, expected ~${this.heartbeatIntervalMs}ms). Force reconnecting...`);
+        console.error(`[CDPClient] Sleep/wake detected (${elapsed}ms gap, expected ~${tickMs}ms). Force reconnecting...`);
         this.forceReconnect().catch(err => {
           console.error('[CDPClient] Post-wake reconnect failed:', err);
         });
@@ -478,7 +484,7 @@ export class CDPClient {
       }
 
       this.checkConnection();
-    }, this.getEffectiveHeartbeatInterval());
+    }, tickMs);
   }
 
   /**
