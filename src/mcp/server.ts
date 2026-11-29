@@ -47,7 +47,8 @@ import { getCDPClient, ConnectionEvent } from '../cdp/client';
 import { getChromeLauncher } from '../chrome/launcher';
 import { getChromePool } from '../chrome/pool';
 import { ToolManifest, ToolEntry, ToolCategory } from '../types/tool-manifest';
-import { DEFAULT_TOOL_EXECUTION_TIMEOUT_MS, DEFAULT_SESSION_INIT_TIMEOUT_MS, DEFAULT_SESSION_INIT_TIMEOUT_AUTO_LAUNCH_MS, DEFAULT_RECONNECT_TIMEOUT_MS, DEFAULT_OPERATION_GATE_TIMEOUT_MS, DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS, DEFAULT_RATE_LIMIT_RPM } from '../config/defaults';
+import { DEFAULT_TOOL_EXECUTION_TIMEOUT_MS, DEFAULT_SESSION_INIT_TIMEOUT_MS, DEFAULT_SESSION_INIT_TIMEOUT_AUTO_LAUNCH_MS, DEFAULT_SESSION_INIT_TIMEOUT_CONSENT_MS, DEFAULT_RECONNECT_TIMEOUT_MS, DEFAULT_OPERATION_GATE_TIMEOUT_MS, DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS, DEFAULT_RATE_LIMIT_RPM } from '../config/defaults';
+import { getPinnedAttachUserDataDir } from '../chrome/auto-connect-state';
 import { createBudget, isLegacyBudgetMode } from '../core/deadline/budget';
 import { SessionInitBudgetExhausted } from '../cdp/errors';
 import { getGlobalEventLoopMonitor } from '../watchdog/event-loop-monitor';
@@ -2771,9 +2772,14 @@ export class MCPServer {
       // + puppeteer.connect (up to 15s) can exceed the default 30s session init timeout.
       if (sessionId && requiresBrowserSession) {
         const globalConfig = getGlobalConfig();
-        const sessionInitTimeout = globalConfig.autoLaunch
-          ? DEFAULT_SESSION_INIT_TIMEOUT_AUTO_LAUNCH_MS
-          : DEFAULT_SESSION_INIT_TIMEOUT_MS;
+        // Attaching to the user's own Chrome waits for a human to click
+        // "Allow"; give that connect a budget a person can meet.
+        const awaitsConsent = getPinnedAttachUserDataDir(globalConfig.port) !== undefined;
+        const sessionInitTimeout = awaitsConsent
+          ? DEFAULT_SESSION_INIT_TIMEOUT_CONSENT_MS
+          : globalConfig.autoLaunch
+            ? DEFAULT_SESSION_INIT_TIMEOUT_AUTO_LAUNCH_MS
+            : DEFAULT_SESSION_INIT_TIMEOUT_MS;
 
         // A-3: Time-based budget propagation. In legacy mode, fall back to the
         // old Promise.race-with-setTimeout pattern so ops can revert instantly

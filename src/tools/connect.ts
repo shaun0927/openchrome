@@ -12,6 +12,7 @@ import { copyToClipboard } from '../connect/clipboard';
 import { openInBrowser } from '../connect/open-url';
 import type { WebAIHostId, ServerConnectionState } from '../connect/types';
 import { getAutoConnectState } from '../chrome/auto-connect-state';
+import { getBrowserHostState } from '../chrome/browser-host-runtime';
 import { getChromePool } from '../chrome/pool';
 import { getDevToolsInstanceInfo } from '../chrome/devtools-info';
 import { getGlobalConfig } from '../config/global';
@@ -75,7 +76,8 @@ const getConnectionInfoDef: MCPToolDefinition = {
     'Returns the MCP server URL, bearer token, settings page URL, step-by-step instructions, and ' +
     '(when Chrome is reachable) a devtools block with live DevTools inspector URLs for all open pages. ' +
     'Use host="openchrome" to introspect the openchrome server itself — when --auto-connect is ' +
-    'active, returns {mode: "auto-connect", userDataDir, port}.',
+    'active, returns {mode: "auto-connect", userDataDir, port}; under --browser <user|dir> it returns ' +
+    '{mode: "browser-host", browser, userDataDir, port, defaultProfileDirectory}.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -108,12 +110,21 @@ const getConnectionInfoHandler: ToolHandler = async (
     // Issue #849: surface the auto-connect state so MCP clients can verify
     // they are talking to an externally-launched Chrome.
     const autoConnect = getAutoConnectState();
+    const browserHost = getBrowserHostState();
     const browserConnection = await getExistingChromeLauncher(getGlobalConfig().port)?.getConnectionInfo()
       ?? { status: 'not_connected', browserIdentity: null, profileType: 'unverified', authentication: 'unverified' };
     const devtools = await devToolsPromise;
     if (autoConnect) {
       const response = {
-        mode: autoConnect.mode,
+        // `--browser <user|dir>` runs this server as the shared host of that
+        // browser; report it as such so clients can tell the two apart.
+        mode: browserHost ? browserHost.mode : autoConnect.mode,
+        ...(browserHost && {
+          browser: browserHost.browser,
+          hostStartedAt: browserHost.startedAt,
+          launchedChrome: browserHost.launchedChrome,
+          defaultProfileDirectory: getGlobalConfig().profileDirectory ?? 'last-active profile window',
+        }),
         browserConnection,
         userDataDir: autoConnect.userDataDir,
         port: autoConnect.port,

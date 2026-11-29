@@ -120,6 +120,12 @@ export const DEFAULT_CHROME_LAUNCH_TIMEOUT_MS = 60000;
  *  own error (with stderr diagnostics) to propagate instead of a generic timeout. */
 export const DEFAULT_SESSION_INIT_TIMEOUT_AUTO_LAUNCH_MS = 75000;
 
+/** Session initialization timeout when the primary Chrome is the user's own
+ *  browser attached with consent (`--browser user`, pinned attach dir). Its
+ *  connect share (~55%) must cover DEFAULT_HOST_CHROME_CONSENT_TIMEOUT_MS so a
+ *  human has time to click "Allow" in Chrome's remote-debugging dialog. */
+export const DEFAULT_SESSION_INIT_TIMEOUT_CONSENT_MS = 120000;
+
 /** Session-init budget fractions (A-3). Must sum to <= 1.0; remainder is buffer.
  *  Used by `connectInternal()` to carve child budgets from the session-init budget.
  *  Override via OPENCHROME_SESSION_INIT_BUDGET_MODE=legacy to fall back to fixed retries. */
