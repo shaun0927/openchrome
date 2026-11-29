@@ -3,8 +3,15 @@ import { assertToolAttemptActive, trackAttemptCommand } from '../core/deadline/t
  * CDP Client - Wrapper around puppeteer-core for Chrome DevTools Protocol
  */
 
+import { spawn } from 'child_process';
+import { randomUUID } from 'crypto';
 import puppeteer, { Browser, BrowserContext, Page, Target, CDPSession } from 'puppeteer-core';
 import { getChromeLauncher } from '../chrome/launcher';
+import { getPinnedAttachUserDataDir } from '../chrome/auto-connect-state';
+import { activateUserChromeForConsent, resolveUserBrowserLocation } from '../chrome/browser-target';
+import { findChromePath } from '../chrome/launcher-chrome-paths';
+import { defaultUserDataDir, pathsEqual } from '../chrome/auto-connect';
+import { trackHostProfileTab, untrackHostProfileTab } from '../chrome/host-profile-tabs';
 import { getGlobalConfig } from '../config/global';
 import { smartGoto } from '../core/page/smart-goto';
 import { getTargetId } from './target-id';
@@ -22,6 +29,7 @@ import {
   DEFAULT_NEW_PAGE_TIMEOUT_MS,
   DEFAULT_PAGE_CONFIG_TIMEOUT_MS,
   DEFAULT_PUPPETEER_CONNECT_TIMEOUT_MS,
+  DEFAULT_HOST_CHROME_CONSENT_TIMEOUT_MS,
   DEFAULT_HEARTBEAT_PING_TIMEOUT_MS,
   DEFAULT_CONNECT_VERIFY_STALENESS_MS,
   DEFAULT_CDP_SEND_TIMEOUT_MS,
@@ -101,6 +109,51 @@ function parseEnvInt(name: string, fallback: number): number {
     return Infinity;
   }
   return parsed;
+}
+
+/**
+ * Which CDPClient owns each connected browser. Tools reach the primary client,
+ * but a page can live on another one (a profile worker on its own port); calls
+ * for such a page are routed to the client that indexed it.
+ */
+const clientsByBrowser = new WeakMap<Browser, CDPClient>();
+
+/** Record `client` as the owner of `browser` (exported for tests). */
+export function registerClientBrowser(browser: Browser, client: CDPClient): void {
+  clientsByBrowser.set(browser, client);
+}
+
+/**
+ * Puppeteer rejects a failed WebSocket handshake with the `ws` ErrorEvent
+ * itself, which stringifies to "[object Object]"; dig out the message.
+ */
+function describeConnectFailure(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === 'object') {
+    const event = err as { message?: unknown; error?: { message?: unknown } };
+    if (typeof event.message === 'string' && event.message) return event.message;
+    if (typeof event.error?.message === 'string') return event.error.message;
+    try { return JSON.stringify(err); } catch { /* fall through */ }
+  }
+  return String(err);
+}
+
+/**
+ * Chrome lists tabs whose renderer is gone (discarded or sleeping tabs) as
+ * page targets with subtype 'disconnected'. They never auto-attach, and
+ * puppeteer.connect() waits for every page target it discovers before it
+ * resolves, so one such tab in an everyday browser makes connect() hang until
+ * our timeout. Skipping them loses nothing: a reloaded tab gets a new target.
+ */
+export function isAttachableTarget(target: Target): boolean {
+  const info = (target as unknown as { _getTargetInfo?: () => { subtype?: string } })._getTargetInfo?.();
+  return info?.subtype !== 'disconnected';
+}
+
+/** The CDP browserContextId behind a Puppeteer target, when it exposes it. */
+function browserContextIdOf(target: Target): string | undefined {
+  const info = (target as unknown as { _getTargetInfo?: () => { browserContextId?: string } })._getTargetInfo?.();
+  return typeof info?.browserContextId === 'string' ? info.browserContextId : undefined;
 }
 
 export class CDPClient {
@@ -403,6 +456,12 @@ export class CDPClient {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     let lastHeartbeatTime = Date.now();
+    const tickMs = this.getEffectiveHeartbeatInterval();
+    // A gap is only suspicious relative to the interval this timer actually
+    // ticks at. Idle mode ticks every max(3x base, 15s), so measuring against
+    // the base interval flagged every ordinary idle tick as a sleep/wake and
+    // tore down a healthy connection. Faster modes keep the base-derived floor.
+    const sleepGapMs = Math.max(tickMs, this.heartbeatIntervalMs) * 3;
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
       const elapsed = now - lastHeartbeatTime;
@@ -410,14 +469,14 @@ export class CDPClient {
 
       // Clock jump detection: if elapsed >> heartbeat interval, system likely slept/woke.
       // Immediately force reconnect instead of waiting for 2× probe failure (35-40s).
-      if (elapsed > this.heartbeatIntervalMs * 3) {
+      if (elapsed > sleepGapMs) {
         // Guard: skip if reconnect is already in progress (prevents concurrent forceReconnect calls)
         if (this.connectionState === 'reconnecting' || this.connectionState === 'connecting') {
           return;
         }
         // Stop heartbeat to prevent further ticks during the reconnect attempt
         this.stopHeartbeat();
-        console.error(`[CDPClient] Sleep/wake detected (${elapsed}ms gap, expected ~${this.heartbeatIntervalMs}ms). Force reconnecting...`);
+        console.error(`[CDPClient] Sleep/wake detected (${elapsed}ms gap, expected ~${tickMs}ms). Force reconnecting...`);
         this.forceReconnect().catch(err => {
           console.error('[CDPClient] Post-wake reconnect failed:', err);
         });
@@ -425,7 +484,7 @@ export class CDPClient {
       }
 
       this.checkConnection();
-    }, this.getEffectiveHeartbeatInterval());
+    }, tickMs);
   }
 
   /**
@@ -779,7 +838,13 @@ export class CDPClient {
     // half-open TCP state. The HTTP endpoint (/json/version) works because it's
     // stateless, but the WebSocket handshake hangs. The first failed attempt sends
     // a TCP RST that clears Chrome's stale state, so the second attempt succeeds.
-    const maxConnectRetries = 3;
+    // The user's everyday Chrome holds each new connection until they click
+    // "Allow" — wait for that once instead of timing out and re-prompting.
+    const awaitsConsent = getPinnedAttachUserDataDir(this.port) !== undefined;
+    const connectTimeoutMs = awaitsConsent
+      ? parseInt(process.env.OPENCHROME_CONSENT_TIMEOUT_MS || '', 10) || DEFAULT_HOST_CHROME_CONSENT_TIMEOUT_MS
+      : DEFAULT_PUPPETEER_CONNECT_TIMEOUT_MS;
+    const maxConnectRetries = awaitsConsent ? 1 : 3;
     let lastError: Error | null = null;
     let attempt = 0;
 
@@ -798,22 +863,41 @@ export class CDPClient {
       }
 
       const wsTimeoutMs = budgetDriven
-        ? Math.max(1, Math.min(DEFAULT_PUPPETEER_CONNECT_TIMEOUT_MS, budget!.remaining()))
-        : DEFAULT_PUPPETEER_CONNECT_TIMEOUT_MS;
+        ? Math.max(1, Math.min(connectTimeoutMs, budget!.remaining()))
+        : connectTimeoutMs;
+      if (awaitsConsent) {
+        console.error(
+          `[CDPClient] Connecting to your Chrome on port ${this.port} — click "Allow" in its ` +
+            `"Allow remote debugging?" dialog (waiting up to ${Math.round(wsTimeoutMs / 1000)}s).`,
+        );
+        if (attempt === 1) {
+          // The dialog opens inside Chrome; bring Chrome forward so it is seen.
+          const pinnedDir = getPinnedAttachUserDataDir(this.port);
+          if (pinnedDir) {
+            await activateUserChromeForConsent(
+              resolveUserBrowserLocation({ kind: 'user-data-dir', userDataDir: pinnedDir })!,
+            ).catch(() => {});
+          }
+        }
+      }
 
       try {
         let wsConnectTid: ReturnType<typeof setTimeout>;
+        const connectPromise = puppeteer.connect({
+          browserWSEndpoint: instance.wsEndpoint,
+          defaultViewport: null,
+          protocolTimeout: parseInt(process.env.OPENCHROME_PROTOCOL_TIMEOUT_MS || '', 10) || DEFAULT_PROTOCOL_TIMEOUT_MS,
+          targetFilter: isAttachableTarget,
+        });
         const connectedBrowser = await Promise.race([
-          puppeteer.connect({
-            browserWSEndpoint: instance.wsEndpoint,
-            defaultViewport: null,
-            protocolTimeout: parseInt(process.env.OPENCHROME_PROTOCOL_TIMEOUT_MS || '', 10) || DEFAULT_PROTOCOL_TIMEOUT_MS,
-          }).finally(() => clearTimeout(wsConnectTid)),
+          connectPromise.finally(() => clearTimeout(wsConnectTid)),
           new Promise<never>((_, reject) => {
-            wsConnectTid = setTimeout(
-              () => reject(new Error(`puppeteer.connect() timed out after ${wsTimeoutMs}ms (WebSocket to ${instance.wsEndpoint})`)),
-              wsTimeoutMs,
-            );
+            wsConnectTid = setTimeout(() => {
+              // The WebSocket stays open while connect() is pending; if it ever
+              // resolves after we gave up, drop it instead of leaking a session.
+              connectPromise.then((late) => late.disconnect()).catch(() => {});
+              reject(new Error(`puppeteer.connect() timed out after ${wsTimeoutMs}ms (WebSocket to ${instance.wsEndpoint})`));
+            }, wsTimeoutMs);
           }),
         ]) as Browser;
 
@@ -827,6 +911,7 @@ export class CDPClient {
         }
 
         this.browser = connectedBrowser;
+        registerClientBrowser(connectedBrowser, this);
 
         if (attempt > 1) {
           const remainingStr = budgetDriven ? `, budget remaining=${budget!.remaining()}ms` : `/${maxConnectRetries}`;
@@ -848,7 +933,7 @@ export class CDPClient {
           this.browser.disconnect().catch(() => {});
           this.browser = null;
         }
-        lastError = err instanceof Error ? err : new Error(String(err));
+        lastError = err instanceof Error ? err : new Error(describeConnectFailure(err));
 
         if (budgetDriven) {
           // If the budget can't fit another meaningful attempt, surface it as
@@ -870,6 +955,11 @@ export class CDPClient {
           // endpoint on the next attempt and refreshes it if Chrome restarted.
           // Brief pause: TCP RST from the timeout needs time to reach Chrome's listener.
           await new Promise(resolve => setTimeout(resolve, 1000));
+        } else if (awaitsConsent) {
+          throw new Error(
+            `Your Chrome did not accept the remote-debugging connection on port ${this.port}. ` +
+              `Click "Allow" in Chrome's "Allow remote debugging?" dialog, then retry. (${lastError.message})`,
+          );
         } else {
           throw lastError;
         }
@@ -1825,6 +1915,104 @@ export class CDPClient {
       }
     }
 
+    return this.prepareNewPage(page, url, { setViewport: true });
+  }
+
+  /**
+   * Open a tab in `profileDirectory` of a running Chrome that hosts several
+   * profiles (the user's everyday browser). CDP's Target.createTarget only
+   * reaches that browser's default profile, so the tab is requested through
+   * Chrome's process singleton — the same path as opening a profile from the
+   * Dock — and picked out by a one-off URL fragment. No cookie bridging: the
+   * tab already lives in the profile's own cookie jar.
+   */
+  async createProfilePage(userDataDir: string, profileDirectory: string, url?: string): Promise<Page> {
+    const browser = this.getBrowser();
+
+    // Every profile window is its own browser context. Once the marker tab
+    // has revealed a profile's context id, later tabs are created directly in
+    // it — no process-singleton round trip, no flashing data: tab.
+    const knownContextId = this.profileContextIds.get(profileDirectory);
+    if (knownContextId) {
+      const page = await this.createPageInBrowserContextId(knownContextId).catch((err) => {
+        console.error(`[CDPClient] Cached context for profile "${profileDirectory}" is gone (${err instanceof Error ? err.message : String(err)}); reopening through Chrome.`);
+        return null;
+      });
+      if (page) {
+        const targetId = getTargetId(page.target());
+        console.error(`[CDPClient] Opened tab ${targetId} in profile "${profileDirectory}" (known context)`);
+        trackHostProfileTab(targetId, () => page.close());
+        page.once('close', () => untrackHostProfileTab(targetId));
+        return this.prepareNewPage(page, url, { setViewport: false });
+      }
+      this.profileContextIds.delete(profileDirectory);
+    }
+
+    const chromePath = findChromePath();
+    if (!chromePath) {
+      throw new Error(`Chrome executable not found; cannot open a tab for profile "${profileDirectory}"`);
+    }
+
+    const marker = `openchrome-${randomUUID()}`;
+    const targetPromise = browser.waitForTarget(
+      (target) => target.type() === 'page' && target.url().includes(marker),
+      { timeout: DEFAULT_NEW_PAGE_TIMEOUT_MS },
+    );
+    // Chrome swaps command-line about: URLs for the New Tab page, so the marker
+    // rides on a data: URL (no network request).
+    const args = [`--profile-directory=${profileDirectory}`, `data:text/plain,${marker}`];
+    if (!pathsEqual(userDataDir, defaultUserDataDir() ?? '')) args.unshift(`--user-data-dir=${userDataDir}`);
+    const opener = spawn(chromePath, args, { detached: true, stdio: 'ignore' });
+    opener.on('error', (err) => console.error(`[CDPClient] Profile tab opener failed: ${err.message}`));
+    opener.unref();
+
+    let target: Target;
+    try {
+      target = await targetPromise;
+    } catch {
+      throw new Error(
+        `Chrome did not open a tab for profile "${profileDirectory}" within ${DEFAULT_NEW_PAGE_TIMEOUT_MS}ms`,
+      );
+    }
+    const page = await target.page();
+    if (!page) throw new Error(`Opened tab for profile "${profileDirectory}" is not a page`);
+    const targetId = getTargetId(target);
+    const contextId = browserContextIdOf(target);
+    if (contextId) this.profileContextIds.set(profileDirectory, contextId);
+    console.error(`[CDPClient] Opened tab ${targetId} in profile "${profileDirectory}"`);
+    trackHostProfileTab(targetId, () => page.close());
+    page.once('close', () => untrackHostProfileTab(targetId));
+    // The window is the user's own; leave its size alone.
+    return this.prepareNewPage(page, url, { setViewport: false });
+  }
+
+  /** Browser context id per host profile, learned from `createProfilePage`. */
+  private readonly profileContextIds = new Map<string, string>();
+
+  /**
+   * Create a page inside a browser context Puppeteer does not model (a profile
+   * window of the user's Chrome) by issuing Target.createTarget ourselves.
+   */
+  private async createPageInBrowserContextId(browserContextId: string): Promise<Page> {
+    const browser = this.getBrowser();
+    const session = await browser.target().createCDPSession();
+    let targetId: string;
+    try {
+      const created = await session.send('Target.createTarget', { url: 'about:blank', browserContextId }) as { targetId: string };
+      targetId = created.targetId;
+    } finally {
+      await session.detach().catch(() => {});
+    }
+    const target = await browser.waitForTarget(
+      (candidate) => getTargetId(candidate) === targetId,
+      { timeout: DEFAULT_NEW_PAGE_TIMEOUT_MS },
+    );
+    const page = await target.page();
+    if (!page) throw new Error(`Target ${targetId} is not a page`);
+    return page;
+  }
+
+  private async prepareNewPage(page: Page, url: string | undefined, options: { setViewport: boolean }): Promise<Page> {
     // Index page for O(1) target-to-page lookups (replaces eager targetcreated indexing)
     {
       const pageTargetId = getTargetId(page.target());
@@ -1835,16 +2023,18 @@ export class CDPClient {
     this.configurePageDefenses(page);
     await applyRegisteredPreloads(page);
 
-    // Set default viewport for consistent debugging experience (non-critical; swallow timeout)
-    let pageConfigTid: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      page.setViewport(CDPClient.DEFAULT_VIEWPORT),
-      new Promise<void>((resolve) => {
-        pageConfigTid = setTimeout(resolve, DEFAULT_PAGE_CONFIG_TIMEOUT_MS);
-      }),
-    ]).finally(() => {
-      if (pageConfigTid) clearTimeout(pageConfigTid);
-    });
+    if (options.setViewport) {
+      // Set default viewport for consistent debugging experience (non-critical; swallow timeout)
+      let pageConfigTid: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        page.setViewport(CDPClient.DEFAULT_VIEWPORT),
+        new Promise<void>((resolve) => {
+          pageConfigTid = setTimeout(resolve, DEFAULT_PAGE_CONFIG_TIMEOUT_MS);
+        }),
+      ]).finally(() => {
+        if (pageConfigTid) clearTimeout(pageConfigTid);
+      });
+    }
 
     if (url) {
       try {
@@ -2412,10 +2602,25 @@ export class CDPClient {
     });
   }
 
+  /** The client connected to the browser `page` belongs to (this one if unknown). */
+  private ownerOf(page: Page): CDPClient {
+    let browser: Browser;
+    try {
+      browser = page.browser();
+    } catch {
+      return this;
+    }
+    if (browser === this.browser) return this;
+    const owner = clientsByBrowser.get(browser);
+    return owner && owner.browser === browser ? owner : this;
+  }
+
   /**
    * Get CDP session for a page
    */
   async getCDPSession(page: Page): Promise<CDPSession> {
+    const owner = this.ownerOf(page);
+    if (owner !== this) return owner.getCDPSession(page);
     const target = page.target();
     const targetId = getTargetId(target);
 
@@ -2448,6 +2653,8 @@ export class CDPClient {
     params?: Record<string, unknown>
   ): Promise<T> {
     assertToolAttemptActive();
+    const owner = this.ownerOf(page);
+    if (owner !== this) return owner.send<T>(page, method, params);
     // Fail fast if the target is no longer valid (browser may have reconnected)
     const targetId = getTargetId(page.target());
     if (targetId && !this.targetIdIndex.has(targetId)) {

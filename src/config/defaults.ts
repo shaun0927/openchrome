@@ -106,6 +106,11 @@ export const DEFAULT_OPERATION_GATE_TIMEOUT_MS = 300000;
  *  Without this, a listening but unresponsive Chrome can block for OS TCP timeout (60-120s). */
 export const DEFAULT_PUPPETEER_CONNECT_TIMEOUT_MS = 15000;
 
+/** How long to hold a connection to the user's everyday Chrome open while it
+ *  shows "Allow remote debugging?" (Chrome 144+ asks on every new connection).
+ *  Override with OPENCHROME_CONSENT_TIMEOUT_MS. */
+export const DEFAULT_HOST_CHROME_CONSENT_TIMEOUT_MS = 60000;
+
 /** Chrome launch timeout in milliseconds. How long to wait for debug port after spawning Chrome.
  *  Override with CHROME_LAUNCH_TIMEOUT_MS environment variable. */
 export const DEFAULT_CHROME_LAUNCH_TIMEOUT_MS = 60000;
@@ -114,6 +119,12 @@ export const DEFAULT_CHROME_LAUNCH_TIMEOUT_MS = 60000;
  *  Must be LONGER than DEFAULT_CHROME_LAUNCH_TIMEOUT_MS (60s) to allow the launcher's
  *  own error (with stderr diagnostics) to propagate instead of a generic timeout. */
 export const DEFAULT_SESSION_INIT_TIMEOUT_AUTO_LAUNCH_MS = 75000;
+
+/** Session initialization timeout when the primary Chrome is the user's own
+ *  browser attached with consent (`--browser user`, pinned attach dir). Its
+ *  connect share (~55%) must cover DEFAULT_HOST_CHROME_CONSENT_TIMEOUT_MS so a
+ *  human has time to click "Allow" in Chrome's remote-debugging dialog. */
+export const DEFAULT_SESSION_INIT_TIMEOUT_CONSENT_MS = 120000;
 
 /** Session-init budget fractions (A-3). Must sum to <= 1.0; remainder is buffer.
  *  Used by `connectInternal()` to carve child budgets from the session-init budget.

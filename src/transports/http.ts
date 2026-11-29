@@ -120,7 +120,10 @@ export class HTTPTransport implements MCPTransport {
   private authToken: string | undefined;
   private authMode: AuthMode;
   private readonly corsAllowedOrigins: Set<string>;
-  private readonly serverOriginHost: string;
+  private serverOriginHost: string;
+  private listeningPromise: Promise<number> | null = null;
+  private resolveListening: ((port: number) => void) | null = null;
+  private rejectListening: ((err: Error) => void) | null = null;
   private sessions: Set<string> = new Set();
   private sseConnections: SSEConnection[] = [];
   private sessionDeleteHandler: ((sessionId: string, tenantId?: string) => void) | null = null;
@@ -299,7 +302,20 @@ export class HTTPTransport implements MCPTransport {
       });
     });
 
+    this.listeningPromise = new Promise<number>((resolve, reject) => {
+      this.resolveListening = resolve;
+      this.rejectListening = reject;
+    });
+    this.listeningPromise.catch(() => { /* surfaced through listening() callers and the error log */ });
     this.server.listen(this.port, this.host, () => {
+      // Port 0 asks the OS for an ephemeral port; adopt whatever was bound so
+      // callers (and the broker discovery metadata) advertise the real one.
+      const address = this.server?.address();
+      if (address && typeof address === 'object' && address.port !== this.port) {
+        this.port = address.port;
+        this.serverOriginHost = formatServerOriginHost(this.host, this.port);
+      }
+      this.resolveListening?.(this.port);
       console.error(`[HTTPTransport] Listening on ${this.host}:${this.port}`);
       console.error(`[HTTPTransport] MCP endpoint: http://${this.host}:${this.port}/mcp`);
       console.error(`[HTTPTransport] SSE endpoint: http://${this.host}:${this.port}/mcp/sse`);
@@ -312,6 +328,7 @@ export class HTTPTransport implements MCPTransport {
 
     this.server.on('error', (err) => {
       console.error(`[HTTPTransport] Server error:`, err);
+      this.rejectListening?.(err);
     });
 
     // Periodic SSE keepalive pings to prevent proxy/LB connection drops
@@ -325,6 +342,22 @@ export class HTTPTransport implements MCPTransport {
       }
     }, SSE_KEEPALIVE_INTERVAL_MS);
     this.sseKeepaliveTimer.unref();
+  }
+
+  /**
+   * Resolves with the bound TCP port once the server is listening. With a
+   * configured port of 0 this is the ephemeral port the OS assigned.
+   */
+  listening(): Promise<number> {
+    if (!this.listeningPromise) {
+      return Promise.reject(new Error('HTTPTransport.start() has not been called'));
+    }
+    return this.listeningPromise;
+  }
+
+  /** The configured port, or the bound port once listening. */
+  getPort(): number {
+    return this.port;
   }
 
   async close(): Promise<void> {
@@ -642,6 +675,15 @@ export class HTTPTransport implements MCPTransport {
       }
     }
     return effectiveTenantId;
+  }
+
+  /**
+   * Clients holding an open SSE stream right now. A stdio bridge attached to a
+   * shared browser host keeps one open for as long as its MCP session lives,
+   * so this is the host's "someone is still using me" signal.
+   */
+  get connectedClientCount(): number {
+    return this.sseConnections.length;
   }
 
   /**

@@ -30,6 +30,16 @@ Restart the MCP host after setup so it reloads the generated configuration.
 openchrome serve --auto-launch --auto-elect --minimal
 ```
 
+To work in your own everyday Chrome (tabs, logins and profiles you already
+have) instead of a managed one, name it explicitly:
+
+```bash
+openchrome serve --browser user
+```
+
+Sessions share one connection to that browser through a per-browser host and
+Chrome is started when it is not running. See [`docs/user-browser.md`](docs/user-browser.md).
+
 Manual Codex CLI configuration:
 
 ```bash
@@ -92,6 +102,7 @@ Full tool catalogue: [`docs/agent/capability-map.md`](docs/agent/capability-map.
 | CLI | [`docs/cli.md`](docs/cli.md) |
 | Playbooks | [`docs/cli/playbook.md`](docs/cli/playbook.md) |
 | MCP topologies | [`docs/mcp/topologies.md`](docs/mcp/topologies.md) |
+| Your own Chrome (`--browser user`) | [`docs/user-browser.md`](docs/user-browser.md) |
 | MCP 2026-07-28 support | [`docs/mcp-2026-07-28.md`](docs/mcp-2026-07-28.md) |
 | HTTP daemon | [`docs/getting-started/http-daemon.md`](docs/getting-started/http-daemon.md) |
 | Security model | [`SECURITY.md`](SECURITY.md) |

@@ -132,4 +132,35 @@ describe('CDPClient heartbeat contracts (#687 Wave 4 prereq)', () => {
     expect(forceReconnectSpy).toHaveBeenCalledTimes(1);
     expect((client as never as { heartbeatTimer: NodeJS.Timeout | null }).heartbeatTimer).toBeNull();
   });
+
+  it('does not treat an ordinary idle-mode tick as a sleep/wake gap', async () => {
+    jest.useFakeTimers({ now: 10_000 });
+    // Production defaults: 5 s base, idle mode ticks every 15 s.
+    const client = connectedClient(makeBrowser(), 5000);
+    const forceReconnectSpy = jest.spyOn(client, 'forceReconnect').mockResolvedValue(undefined);
+
+    client.setHeartbeatMode('idle');
+    (client as never as { startHeartbeat: () => void }).startHeartbeat();
+    // Timers fire a few ms late in practice (the field log showed 15001-15003 ms).
+    for (let i = 0; i < 3; i++) {
+      jest.setSystemTime(Date.now() + 3);
+      await jest.advanceTimersByTimeAsync(15_000);
+    }
+
+    expect(forceReconnectSpy).not.toHaveBeenCalled();
+    stopHeartbeat(client);
+  });
+
+  it('still detects a real sleep gap while in idle mode', async () => {
+    jest.useFakeTimers({ now: 10_000 });
+    const client = connectedClient(makeBrowser(), 5000);
+    const forceReconnectSpy = jest.spyOn(client, 'forceReconnect').mockResolvedValue(undefined);
+
+    client.setHeartbeatMode('idle');
+    (client as never as { startHeartbeat: () => void }).startHeartbeat();
+    jest.setSystemTime(Date.now() + 10 * 60_000); // lid closed for 10 minutes
+    await jest.advanceTimersByTimeAsync(15_000);
+
+    expect(forceReconnectSpy).toHaveBeenCalledTimes(1);
+  });
 });

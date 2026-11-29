@@ -481,6 +481,7 @@ program
   // documented; the passthrough already forwards them.
   .option('--transport <mode>', 'Transport mode: stdio, http, or both')
   .option('--auth-token <token>', 'Bearer token for HTTP transport')
+  .option('--browser <spec>', 'Work in an explicitly named browser: "user" (your everyday Chrome; ":beta|:dev|:canary" for another channel), a Chrome user-data dir, or "port:<n>". user/dir targets start Chrome when needed and share one connection across sessions through a per-browser host. Also: OPENCHROME_BROWSER.')
   .option('--auto-connect [userDataDir]', 'Attach to a Chrome you started yourself by reading <userDataDir>/DevToolsActivePort (#849). Implies --launch-mode=attach.')
   .option('--launch-mode <mode>', 'Chrome launch mode: auto | attach | isolated (#659)')
   // Never let the bin wrapper reject a flag that the real serve implementation in

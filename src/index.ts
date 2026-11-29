@@ -50,12 +50,14 @@ import { setComponent, resetReadinessMachine } from './watchdog/readiness';
 import { wireChromeReadiness } from './watchdog/chrome-readiness';
 import {
   DuplicateControllerError,
+  acquireControllerLock,
   acquireControllerLockWithHealthCheck,
   formatDuplicateControllerMessage,
   startControllerHeartbeat,
   type ControllerHeartbeatHandle,
   type ControllerLockHandle,
 } from './chrome/controller-lock';
+import { claimOverflowSlot, OnBusyMode, resolveOnBusyMode, seedOverflowProfile } from './chrome/overflow-session';
 import { fetchJsonVersion } from './chrome/devtools-info';
 import { getCurrentControllerTopology } from './chrome/duplicate-controller-diagnostics';
 import { isAutoElectEnabled, shouldElectBrokerOwner, shouldClientAutoConnect, defaultBrokerHttpPort } from './broker/auto-elect';
@@ -134,6 +136,7 @@ program
   .option('--broker', 'Run as the shared-profile broker owner (HTTP daemon plus broker discovery metadata)')
   .option('--connect-broker', 'Proxy stdio MCP requests to the discovered broker instead of attaching to Chrome directly')
   .option('--auto-elect', 'Coordinated sharing (#1480): force-enable auto-election for compatible serve paths (also: OPENCHROME_AUTO_ELECT=1).')
+  .option('--on-busy <mode>', 'When another OpenChrome session already owns this port/profile: "broker" shares it (auto-elect), "new-port" launches a separate Chrome on the next free port, closed when this session ends (also: OPENCHROME_ON_BUSY).')
   .option('--no-auto-elect', 'Disable coordinated auto-election and preserve fail-fast duplicate-controller behavior (also: OPENCHROME_AUTO_ELECT=0).')
   .option('--idle-timeout <duration>', 'Self-exit (code 0) after idle window with zero sessions. Format: <number>(ms|s|m|h), e.g. 30m, 90s, 500ms. Bare numbers are rejected. Also: OPENCHROME_IDLE_TIMEOUT_MS env var (integer ms). Default: disabled.')
   .option('--pilot', 'Enable experimental pilot tier. Off by default; lazy-loads src/pilot/ modules when set. Also: OPENCHROME_PILOT=1 env var.')
@@ -141,11 +144,13 @@ program
   .option('--tools-only <csv>', 'Expose only tools belonging to the specified capability groups (comma-separated). Valid values: core,crawl,recording,workflow,storage,profile,totp,pilot. Default: all groups exposed.')
   .option('--disable-tools <csv>', 'Remove tools belonging to the specified capability groups (comma-separated). Valid values: core,crawl,recording,workflow,storage,profile,totp,pilot.')
   .option('--introspect-tools-list', 'Print tools/list as compact JSON to stdout and exit (no Chrome/CDP startup). Used by lint-tool-schemas.mjs.')
+  .option('--browser <spec>', 'Work in an explicitly named browser: "user" (the current user\'s everyday Chrome; add ":beta|:dev|:canary" for another channel), a Chrome user-data dir, or "port:<n>" for a Chrome already exposing --remote-debugging-port. "user" and dir targets attach through <dir>/DevToolsActivePort (chrome://inspect → Allow remote debugging), start Chrome when it is not running, and share one connection across every OpenChrome session through a per-browser host. Also: OPENCHROME_BROWSER.')
+  .option('--browser-host', 'Internal: run as the shared per-browser host that --browser sessions proxy to (started automatically).')
   .option('--auto-connect [userDataDir]', 'Attach to a Chrome you started yourself by reading <userDataDir>/DevToolsActivePort (#849). When omitted, uses the platform-default Chrome user-data dir. Also: OPENCHROME_AUTO_CONNECT=<dir> env var. Implies --launch-mode=attach.')
   .option('--launch-mode <mode>', 'Chrome launch mode: auto | attach | isolated (#659). Also: OPENCHROME_LAUNCH_MODE env var.')
   .option('--secrets <path>', 'Load a dotenv-format secrets file (KEY=value per line). Tokens "${SECRET:NAME}" in tool arguments are substituted to the real value at MCP request deserialization; the same values are redacted from every LLM-visible artifact (responses, trace, skill records, journal). Default: no secrets loaded. P3: no OS keychain integration.')
   .option('--codegen <mode>', 'Opt-in replay artifact generation: off, puppeteer, playwright, or mcp-replay. Default: off (no response shape changes). Also: OPENCHROME_CODEGEN.')
-  .action(async (options: { port: string; autoLaunch?: boolean; allowUnsafeSharedAttach?: boolean; userDataDir?: string; profileDirectory?: string; chromeBinary?: string; headlessShell?: boolean; headless?: boolean; visible?: boolean; windowSize?: string; windowPosition?: string; windowBounds?: string; startMaximized?: boolean; restartChrome?: boolean; hybrid?: boolean; lpPort?: string; blockedDomains?: string; auditLog?: boolean; sanitizeContent?: boolean; allTools?: boolean; minimal?: boolean; serverMode?: boolean; http?: string | boolean; authToken?: string; transport?: string; broker?: boolean; connectBroker?: boolean; autoElect?: boolean; idleTimeout?: string; allowUnauthenticatedHttp?: boolean; pilot?: boolean; slim?: boolean; toolsOnly?: string; disableTools?: string; introspectToolsList?: boolean; autoConnect?: string | boolean; launchMode?: string; secrets?: string; codegen?: string }) => {
+  .action(async (options: { port: string; autoLaunch?: boolean; allowUnsafeSharedAttach?: boolean; userDataDir?: string; profileDirectory?: string; chromeBinary?: string; headlessShell?: boolean; headless?: boolean; visible?: boolean; windowSize?: string; windowPosition?: string; windowBounds?: string; startMaximized?: boolean; restartChrome?: boolean; hybrid?: boolean; lpPort?: string; blockedDomains?: string; auditLog?: boolean; sanitizeContent?: boolean; allTools?: boolean; minimal?: boolean; serverMode?: boolean; http?: string | boolean; authToken?: string; transport?: string; broker?: boolean; connectBroker?: boolean; autoElect?: boolean; idleTimeout?: string; allowUnauthenticatedHttp?: boolean; pilot?: boolean; slim?: boolean; toolsOnly?: string; disableTools?: string; introspectToolsList?: boolean; autoConnect?: string | boolean; launchMode?: string; secrets?: string; codegen?: string; onBusy?: string; browser?: string; browserHost?: boolean }) => {
     const { normalizeCodegenMode, setCodegenMode } = await import('./core/codegen');
     const codegenMode = normalizeCodegenMode(options.codegen ?? process.env.OPENCHROME_CODEGEN);
     setCodegenMode(codegenMode);
@@ -178,6 +183,66 @@ program
     let port = parseInt(options.port, 10);
 
     let autoLaunch = options.autoLaunch || false;
+
+    // ─── --browser <spec>: an explicitly named browser ───────────────────
+    // `user` / `<user-data-dir>` targets never attach from this process. A
+    // stdio session proxies to the one shared browser host for that browser
+    // (starting it when needed); only the host itself — this same command with
+    // --browser-host — attaches over CDP. `port:<n>` is plain attach mode.
+    const browserRaw = options.browser ?? process.env.OPENCHROME_BROWSER;
+    let browserHost: import('./chrome/browser-host-runtime').BrowserHostRuntime | null = null;
+    if (browserRaw !== undefined && browserRaw !== '') {
+      const { parseBrowserTargetSpec, resolveUserBrowserLocation, formatBrowserTargetError } = await import('./chrome/browser-target');
+      let spec: import('./chrome/browser-target').BrowserTargetSpec;
+      try {
+        spec = parseBrowserTargetSpec(browserRaw);
+      } catch (err) {
+        console.error(`[openchrome] ${formatBrowserTargetError(err)}`);
+        process.exit(2);
+      }
+      if (options.autoLaunch || options.autoConnect !== undefined || options.broker || options.connectBroker) {
+        console.error('[openchrome] --browser cannot be combined with --auto-launch, --auto-connect, --broker or --connect-broker.');
+        process.exit(2);
+      }
+      if (spec.kind === 'port') {
+        port = spec.port;
+        options.port = String(spec.port);
+        options.launchMode = 'attach';
+        autoLaunch = false;
+        console.error(`[openchrome] Browser target: Chrome on debug port ${spec.port} (attach only)`);
+      } else {
+        const location = resolveUserBrowserLocation(spec)!;
+        const serveArgs = process.argv.slice(process.argv.indexOf('serve') + 1);
+        if (!options.browserHost) {
+          const { runBrowserHostClient } = await import('./chrome/browser-host-runtime');
+          await runBrowserHostClient({
+            spec,
+            location,
+            serveArgs,
+            authToken: options.authToken || process.env.OPENCHROME_AUTH_TOKEN,
+          });
+          return;
+        }
+        const { prepareBrowserHost } = await import('./chrome/browser-host-runtime');
+        try {
+          browserHost = await prepareBrowserHost({ spec, location });
+        } catch (err) {
+          // The client that started us already tried to make the browser
+          // reachable; a failure here means it vanished in between. Exit
+          // non-zero so the client reports the log instead of waiting.
+          console.error(`[openchrome] browser host: ${formatBrowserTargetError(err)}`);
+          process.exit(3);
+        }
+        port = browserHost.endpoint.port;
+        options.userDataDir = browserHost.location.userDataDir;
+        options.launchMode = 'attach';
+        autoLaunch = false;
+        options.transport = 'http';
+        options.autoElect = false;
+        if (process.env.OPENCHROME_USER_TABS === undefined) process.env.OPENCHROME_USER_TABS = '1';
+        console.error(`[openchrome] Browser host for ${browserHost.location.userDataDir}: Chrome on port ${port}`);
+      }
+    }
 
     // ─── --auto-connect (#849) ──────────────────────────────────────────
     // Resolve the auto-connect intent up front. When set, it:
@@ -272,7 +337,7 @@ program
       options.headless = true;
       console.error('[openchrome] Server mode: enabled (headless, no cookie bridge)');
     }
-    const userDataDir = options.userDataDir || process.env.CHROME_USER_DATA_DIR || undefined;
+    let userDataDir = options.userDataDir || process.env.CHROME_USER_DATA_DIR || undefined;
     const profileDirectory = options.profileDirectory || process.env.CHROME_PROFILE_DIRECTORY || undefined;
     const chromeBinary = options.chromeBinary || process.env.CHROME_BINARY || undefined;
     const useHeadlessShell = options.headlessShell || false;
@@ -334,7 +399,14 @@ program
       // contract that Chrome is available before traffic is admitted.
       eagerStartup: Boolean(options.serverMode) || (useHttp && !brokerOwner),
     });
-    const lockUserDataDir = resolveControllerLockUserDataDir(userDataDir, useHeadlessShell);
+    let lockUserDataDir = resolveControllerLockUserDataDir(userDataDir, useHeadlessShell);
+    let onBusy: OnBusyMode | undefined;
+    try {
+      onBusy = resolveOnBusyMode(options.onBusy);
+    } catch (err) {
+      console.error(`[openchrome] Error: ${(err as Error).message}`);
+      process.exit(2);
+    }
 
     // #1359 P3a: the broker is the single CDP owner for a (port, userDataDir).
     // Refuse to publish broker metadata when this process did not take Chrome
@@ -366,7 +438,25 @@ program
 
     let controllerLock: ControllerLockHandle | null = null;
     const unsafeSharedAttach = options.allowUnsafeSharedAttach || process.env.OPENCHROME_ALLOW_UNSAFE_SHARED_ATTACH === '1';
-    if (autoLaunch) {
+    if (browserHost) {
+      // One host per browser. A second host (two sessions raced to start one)
+      // exits 0 so its starter picks up the winner's discovery metadata.
+      try {
+        controllerLock = acquireControllerLock({
+          port: browserHost.lockPort,
+          userDataDir: browserHost.location.userDataDir,
+          lifecycleMode: 'attach',
+          transportMode: 'http',
+        });
+        lockUserDataDir = browserHost.location.userDataDir;
+      } catch (err) {
+        if (err instanceof DuplicateControllerError) {
+          console.error(`[openchrome] browser host: another host (pid ${err.owner.pid}) already serves ${browserHost.location.userDataDir}; exiting.`);
+          process.exit(0);
+        }
+        throw err;
+      }
+    } else if (autoLaunch) {
       if (unsafeSharedAttach) {
         console.error(
           '[openchrome] Warning: unsafe shared attach guard bypassed. Multiple direct OpenChrome controllers for the same Chrome/profile can disconnect or close each other\'s targets.',
@@ -388,13 +478,34 @@ program
             // Always emit the full diagnostic to stderr (CLI/operator path).
             console.error(formatDuplicateControllerMessage(err));
 
+            // --on-busy new-port: this host gets its own Chrome on the next free
+            // port instead of sharing the owner's. It is owned (and killed on
+            // exit) by this process exactly like the default auto-launch.
+            if (onBusy === 'new-port') {
+              const slot = await claimOverflowSlot({
+                basePort: port,
+                lifecycleMode: options.launchMode || 'auto',
+                transportMode,
+              });
+              if (slot) {
+                console.error(`[openchrome] on-busy=new-port: port ${port} is in use; using port ${slot.port} with profile ${slot.userDataDir}`);
+                seedOverflowProfile(slot.userDataDir);
+                port = slot.port;
+                userDataDir = slot.userDataDir;
+                lockUserDataDir = slot.userDataDir;
+                controllerLock = slot.lock;
+              } else {
+                console.error('[openchrome] on-busy=new-port: no free overflow port; falling back to duplicate-controller handling.');
+              }
+            }
+
             // #1480 S3: auto-elect loser attaches to the healthy owner's broker
             // instead of failing fast. The owner may have only just won the lock
             // (this collision is the race), so poll briefly for its broker
             // discovery metadata before giving up. If a broker is found, become a
             // coordinated --connect-broker client; the previously-rejected surplus
             // session now works.
-            if (autoElect) {
+            if (!controllerLock && autoElect) {
               const { resolveLiveBrokerMetadata } = await import('./broker/discovery');
               const { BrokerProxyStdioBridge } = await import('./transports/broker-proxy');
               let broker = await resolveLiveBrokerMetadata(port, lockUserDataDir);
@@ -424,14 +535,17 @@ program
             // An auto-elect loser that found no broker is also a stdio host
             // session (the elected owner serves stdio to its own host); surface
             // the MCP error to it too rather than a bare exit(2).
-            if ((transportMode === 'stdio' || autoElect) && !process.stdin.isTTY) {
-              const { DuplicateControllerErrorServer } = await import('./transports/duplicate-controller-error-server');
-              new DuplicateControllerErrorServer(err).start();
-              return;
+            if (!controllerLock) {
+              if ((transportMode === 'stdio' || autoElect) && !process.stdin.isTTY) {
+                const { DuplicateControllerErrorServer } = await import('./transports/duplicate-controller-error-server');
+                new DuplicateControllerErrorServer(err).start();
+                return;
+              }
+              process.exit(2);
             }
-            process.exit(2);
+          } else {
+            throw err;
           }
-          throw err;
         }
       }
     }
@@ -683,6 +797,7 @@ program
     // CDP reachability contract used for crash/relaunch ownership safety.
     controllerHeartbeat = controllerLock
       ? startControllerHeartbeat(controllerLock, async () => {
+          if (browserHost) return browserHost.isBrowserReachable();
           if (!ownerHeartbeatRequiresChrome(startupPolicy, cdpClient.hasBrowserDemandStarted())) {
             return true;
           }
@@ -753,16 +868,13 @@ program
         }
       } catch { /* launcher may not be initialized */ }
 
-      // Also kill any pool Chrome instances (skipping attach-mode entries).
+      // Also kill pool Chrome instances this process is responsible for: never
+      // a user-started Chrome, and a shared profile Chrome only when this is
+      // its last live session.
       try {
         const { getChromePool } = require('./chrome/pool');
-        const pool = getChromePool();
-        for (const [, instance] of pool.getInstances()) {
-          if (instance.launcher.getInstance?.()?.launchMode === 'attach') continue;
-          const pid = instance.launcher.getChromePid();
-          if (pid) {
-            killChromeTree(pid);
-          }
+        for (const pid of getChromePool().releaseAllForExit()) {
+          killChromeTree(pid);
         }
       } catch { /* pool may not be initialized */ }
     });
@@ -920,6 +1032,49 @@ program
         process.on('exit', () => { recordBrokerStopped(); removeBrokerMetadata(port, lockUserDataDir); });
         console.error(`[openchrome] Broker metadata: ${metadata.endpoint}${electBrokerOwner ? ' (auto-elected)' : ''}`);
       }
+    } else if (browserHost) {
+      // The host is reached only through its discovery metadata, so it binds an
+      // ephemeral loopback port (OPENCHROME_HTTP_PORT pins one) and advertises
+      // whatever the OS assigned. Loopback-only and same-user, like auto-elect.
+      const httpPort = parseInt(process.env.OPENCHROME_HTTP_PORT || '', 10) || 0;
+      const httpHost = '127.0.0.1';
+      // The host drives the user's signed-in browser, so its endpoint never
+      // runs without a bearer token. Without a configured token it mints one
+      // and stores it owner-only next to the discovery metadata; sessions
+      // read it from there. Only an explicit opt-out disables auth.
+      const { generateBrowserHostToken, writeBrowserHostToken, removeBrowserHostToken } = await import('./chrome/browser-host');
+      const hostToken = authToken ?? generateBrowserHostToken();
+      const hostTokenFile = writeBrowserHostToken(browserHost.location.userDataDir, hostToken);
+      process.on('exit', () => removeBrowserHostToken(browserHost!.location.userDataDir));
+      if (!authToken) console.error(`[openchrome] Bearer token authentication: enabled (generated; stored owner-only at ${hostTokenFile})`);
+      const { HTTPTransport } = require('./transports/http');
+      const httpTrans = new HTTPTransport(
+        httpPort,
+        httpHost,
+        hostToken,
+        { ...(apiKeyStore ? { apiKeyStore } : {}), allowUnauthenticatedHttp: explicitAllowUnauthenticatedHttp },
+      ) as import('./transports/http').HTTPTransport;
+      httpTransport = httpTrans;
+      server.start(httpTrans);
+      let boundPort: number;
+      try {
+        boundPort = await httpTrans.listening();
+      } catch (err) {
+        console.error(`[openchrome] browser host: HTTP transport failed to listen: ${err instanceof Error ? err.message : String(err)}`);
+        process.exit(3);
+      }
+      const { publishBrokerMetadata, removeBrokerMetadata } = await import('./broker/discovery');
+      const { setBrokerOwnerMode, recordBrokerStopped } = await import('./broker/lifecycle');
+      setBrokerOwnerMode(true);
+      const metadata = publishBrokerMetadata({
+        port: browserHost.lockPort,
+        userDataDir: browserHost.location.userDataDir,
+        httpHost,
+        httpPort: boundPort,
+        authTokenEnv: brokerAuthTokenEnv,
+      });
+      process.on('exit', () => { recordBrokerStopped(); removeBrokerMetadata(browserHost!.lockPort, browserHost!.location.userDataDir); });
+      console.error(`[openchrome] Browser host ready: ${metadata.endpoint} (sessions attach through --browser ${browserRaw})`);
     } else if (useHttp) {
       const httpPort = typeof options.http === 'string' ? parseInt(options.http, 10) : parseInt(process.env.OPENCHROME_HTTP_PORT || '', 10) || 3100;
       const httpHost = (options as Record<string, unknown>).httpHost as string || process.env.OPENCHROME_HTTP_HOST || '127.0.0.1';
@@ -947,7 +1102,10 @@ program
     // never what an operator wants). Invalid values fail startup loudly per
     // acceptance criterion 12.
     let idleTimeoutMs: number | null = null;
-    if (options.idleTimeout !== undefined) {
+    if (browserHost && options.idleTimeout === undefined && !process.env.OPENCHROME_IDLE_TIMEOUT_MS) {
+      // A host nobody talks to should not outlive the sessions that started it.
+      idleTimeoutMs = browserHost.defaultIdleTimeoutMs;
+    } else if (options.idleTimeout !== undefined) {
       try {
         idleTimeoutMs = parseDuration(options.idleTimeout);
       } catch (err) {
@@ -1007,7 +1165,16 @@ program
     // proactively connect so daemon /ready probes can become ready before the
     // first MCP tool call.
     const chromeReadiness = wireChromeReadiness(cdpClient);
-    chromeReadiness.initializeStartupConnection();
+    if (browserHost) {
+      // Attaching is what triggers Chrome's "Allow remote debugging?" dialog;
+      // do it on the first browser action, not when the host boots.
+      browserHost.watchBrowser(cdpClient, (reason) => {
+        console.error(`[openchrome] browser host: ${reason}; shutting down so sessions reconnect to the browser's next endpoint.`);
+        enhancedShutdown('browser-gone').catch(() => process.exit(0));
+      });
+    } else {
+      chromeReadiness.initializeStartupConnection();
+    }
 
     // Wire session manager into HTTP transport for dashboard API endpoints
     if (httpTransport) {
@@ -1333,7 +1500,10 @@ program
       idleTimeout = installIdleTimeout({
         windowMs: idleTimeoutMs,
         idleState,
-        sessionCountFn: () => sessionManager.sessionCount,
+        // An attached client counts even when its browser sessions were
+        // reaped (session TTL, memory pressure): exiting under it would leave
+        // the client's workspace handles pointing at a dead process.
+        sessionCountFn: () => sessionManager.sessionCount + (httpTransport?.connectedClientCount ?? 0),
         exitFn: () => {
           // Route through enhancedShutdown so the reentrancy guard and the
           // normal teardown sequence both apply. The shutdown awaits

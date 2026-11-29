@@ -7,6 +7,11 @@ documented record of the active remote-debugging port.
 This eliminates the manual port hand-off that the `--attach` /
 `--remote-debugging-port` workflow requires.
 
+> To work in your everyday Chrome with one shared connection across sessions,
+> Chrome started on demand and actionable errors, prefer
+> [`--browser user`](user-browser.md). `--auto-connect` remains the low-level,
+> single-process attach described here.
+
 ## Quick start
 
 1. Launch Chrome yourself with `--remote-debugging-port=0` (let Chrome pick a

@@ -29,6 +29,7 @@ import { getRefIdManager } from '../core/perception/ref-id-manager';
 import { smartGoto } from '../core/page/smart-goto';
 import { DEFAULT_NAVIGATION_TIMEOUT_MS, DEFAULT_MAX_TARGETS_PER_WORKER, DEFAULT_MEMORY_PRESSURE_THRESHOLD, DEFAULT_CREATE_TARGET_TIMEOUT_MS, DEFAULT_COOKIE_CONTEXT_TIMEOUT_MS, DEFAULT_WATCHDOG_INTERVAL_MS } from '../config/defaults';
 import * as os from 'os';
+import { getAvailableMemoryBytes } from '../utils/available-memory';
 import { BrowserRouter } from '../router';
 import { BrowserBackend, HybridConfig, RouteReason } from '../types/browser-backend';
 import { StorageStateManager } from '../storage-state';
@@ -455,10 +456,12 @@ export class SessionManager {
         }
         this.lastCleanupTime = Date.now();
 
-        // Memory pressure monitoring: aggressive cleanup when free RAM is low
-        const freeMemory = os.freemem();
+        // Memory pressure monitoring: aggressive cleanup when available RAM is low.
+        // Not os.freemem(): on macOS it excludes reclaimable cache and is
+        // almost always below the threshold (see utils/available-memory).
+        const freeMemory = await getAvailableMemoryBytes();
         if (freeMemory < this.config.memoryPressureThreshold) {
-          console.error(`[SessionManager] Memory pressure detected: ${Math.round(freeMemory / 1024 / 1024)}MB free (threshold: ${Math.round(this.config.memoryPressureThreshold / 1024 / 1024)}MB)`);
+          console.error(`[SessionManager] Memory pressure detected: ${Math.round(freeMemory / 1024 / 1024)}MB available (threshold: ${Math.round(this.config.memoryPressureThreshold / 1024 / 1024)}MB)`);
           const aggressiveTTL = 5 * 60 * 1000; // 5-minute TTL instead of normal 30-minute
           const aggressiveDeleted = await this.cleanupInactiveSessions(aggressiveTTL, { force: true });
           if (aggressiveDeleted.length > 0) {
@@ -908,6 +911,7 @@ export class SessionManager {
     let workerPort: number | undefined;
     let workerPoolOrigin: string | undefined;
     let workerProfileDirectory: string | undefined;
+    let workerProfileHostUserDataDir: string | undefined;
 
     if (options.profileDirectory && !options.port) {
       // Multi-profile: lazily enable pool and acquire profile-specific instance
@@ -918,16 +922,27 @@ export class SessionManager {
         workerPort = poolInstance.port;
         workerPoolOrigin = origin;
         workerProfileDirectory = options.profileDirectory;
+        workerProfileHostUserDataDir = poolInstance.hostUserDataDir;
 
-        const workerCdpClient = this.cdpFactory.getOrCreate(workerPort, {
-          autoLaunch: getGlobalConfig().autoLaunch,
-        });
-        this.bindTargetLifecycle(workerCdpClient);
-        if (!workerCdpClient.isConnected()) {
-          await workerCdpClient.connect();
+        if (poolInstance.hostUserDataDir && workerPort === this.cdpClient.getPort()) {
+          // The profile lives in the browser the primary client is attached to.
+          // A second CDP connection to the same Chrome would only make the user
+          // approve "Allow remote debugging?" again — reuse the primary client.
+          if (!this.cdpClient.isConnected()) {
+            await this.cdpClient.connect();
+          }
+          console.error(`[SessionManager] Worker ${workerId} assigned to profile "${options.profileDirectory}" in the attached browser (port ${workerPort})`);
+        } else {
+          const workerCdpClient = this.cdpFactory.getOrCreate(workerPort, {
+            autoLaunch: getGlobalConfig().autoLaunch,
+          });
+          this.bindTargetLifecycle(workerCdpClient);
+          if (!workerCdpClient.isConnected()) {
+            await workerCdpClient.connect();
+          }
+
+          console.error(`[SessionManager] Worker ${workerId} assigned to profile "${options.profileDirectory}" on port ${workerPort}`);
         }
-
-        console.error(`[SessionManager] Worker ${workerId} assigned to profile "${options.profileDirectory}" on port ${workerPort}`);
       } catch (err) {
         console.error(`[SessionManager] Profile acquisition failed for "${options.profileDirectory}":`, err);
         throw err; // Propagate — caller explicitly requested a profile
@@ -978,7 +993,10 @@ export class SessionManager {
     const effectiveCdpClient = workerPort
       ? (this.cdpFactory.get(workerPort) ?? this.cdpClient)
       : this.cdpClient;
-    const context = options.shareCookies
+    // A profile worker exists to act as that signed-in profile, so it uses the
+    // profile Chrome's own (default) context instead of an isolated one.
+    const shareCookies = options.shareCookies ?? Boolean(workerProfileDirectory);
+    const context = shareCookies
       ? null
       : await effectiveCdpClient.createBrowserContext();
 
@@ -992,6 +1010,7 @@ export class SessionManager {
       port: workerPort,
       poolOrigin: workerPoolOrigin,
       profileDirectory: workerProfileDirectory,
+      ...(workerProfileHostUserDataDir && { profileHostUserDataDir: workerProfileHostUserDataDir }),
     };
 
     session.workers.set(workerId, worker);
@@ -1213,6 +1232,17 @@ export class SessionManager {
     }
     const useNamedContext = !!isolatedContext && isolatedContext !== DEFAULT_CONTEXT_NAME;
 
+    // In an attached multi-profile browser a plain tab goes to whichever
+    // profile window the user touched last. `--profile-directory` pins the
+    // default instead, so every unqualified tab of this server opens there.
+    if (!profileDirectory && !workerId && !useNamedContext) {
+      const pinnedProfile = getGlobalConfig().profileDirectory;
+      if (pinnedProfile && this.cdpClient.getChromeLifecycleMode() === 'attach') {
+        profileDirectory = pinnedProfile;
+        workerId = `profile:${pinnedProfile}`;
+      }
+    }
+
     const worker = await this.getOrCreateWorker(sessionId, workerId, {
       profileDirectory,
       targetUrl: url,
@@ -1256,6 +1286,10 @@ export class SessionManager {
         // Named-context path: bypass the pool (which serves the default
         // context) and create directly inside the named BrowserContext.
         page = await cdpClient.createPage(url, namedContext);
+      } else if (worker.profileHostUserDataDir && worker.profileDirectory) {
+        // The everyday Chrome hosts every profile, but CDP can only create
+        // tabs in its default one — open the tab through Chrome itself.
+        page = await cdpClient.createProfilePage(worker.profileHostUserDataDir, worker.profileDirectory, url);
       } else if (this.connectionPool && this.config.useConnectionPool) {
         let poolPage: Page | null = null;
         try {
