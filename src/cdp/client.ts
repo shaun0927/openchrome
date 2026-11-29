@@ -138,6 +138,18 @@ function describeConnectFailure(err: unknown): string {
   return String(err);
 }
 
+/**
+ * Chrome lists tabs whose renderer is gone (discarded or sleeping tabs) as
+ * page targets with subtype 'disconnected'. They never auto-attach, and
+ * puppeteer.connect() waits for every page target it discovers before it
+ * resolves, so one such tab in an everyday browser makes connect() hang until
+ * our timeout. Skipping them loses nothing: a reloaded tab gets a new target.
+ */
+export function isAttachableTarget(target: Target): boolean {
+  const info = (target as unknown as { _getTargetInfo?: () => { subtype?: string } })._getTargetInfo?.();
+  return info?.subtype !== 'disconnected';
+}
+
 /** The CDP browserContextId behind a Puppeteer target, when it exposes it. */
 function browserContextIdOf(target: Target): string | undefined {
   const info = (target as unknown as { _getTargetInfo?: () => { browserContextId?: string } })._getTargetInfo?.();
@@ -865,17 +877,21 @@ export class CDPClient {
 
       try {
         let wsConnectTid: ReturnType<typeof setTimeout>;
+        const connectPromise = puppeteer.connect({
+          browserWSEndpoint: instance.wsEndpoint,
+          defaultViewport: null,
+          protocolTimeout: parseInt(process.env.OPENCHROME_PROTOCOL_TIMEOUT_MS || '', 10) || DEFAULT_PROTOCOL_TIMEOUT_MS,
+          targetFilter: isAttachableTarget,
+        });
         const connectedBrowser = await Promise.race([
-          puppeteer.connect({
-            browserWSEndpoint: instance.wsEndpoint,
-            defaultViewport: null,
-            protocolTimeout: parseInt(process.env.OPENCHROME_PROTOCOL_TIMEOUT_MS || '', 10) || DEFAULT_PROTOCOL_TIMEOUT_MS,
-          }).finally(() => clearTimeout(wsConnectTid)),
+          connectPromise.finally(() => clearTimeout(wsConnectTid)),
           new Promise<never>((_, reject) => {
-            wsConnectTid = setTimeout(
-              () => reject(new Error(`puppeteer.connect() timed out after ${wsTimeoutMs}ms (WebSocket to ${instance.wsEndpoint})`)),
-              wsTimeoutMs,
-            );
+            wsConnectTid = setTimeout(() => {
+              // The WebSocket stays open while connect() is pending; if it ever
+              // resolves after we gave up, drop it instead of leaking a session.
+              connectPromise.then((late) => late.disconnect()).catch(() => {});
+              reject(new Error(`puppeteer.connect() timed out after ${wsTimeoutMs}ms (WebSocket to ${instance.wsEndpoint})`));
+            }, wsTimeoutMs);
           }),
         ]) as Browser;
 
