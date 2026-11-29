@@ -45,6 +45,24 @@ openchrome serve --auto-launch --auto-elect --minimal
 
 For one `(port, userDataDir)`, exactly one process remains the direct Chrome/CDP owner. Surplus sessions attach as broker clients instead of becoming unsafe second direct controllers.
 
+## Your own Chrome: shared browser host
+
+Use this to work in the Chrome you already use, with its logins and profiles:
+
+```bash
+openchrome serve --browser user
+```
+
+Every `--browser` session is a stdio bridge. The first one starts one detached
+`openchrome serve --browser user --browser-host` process for that browser; it
+owns the single CDP connection, listens on an ephemeral loopback port and
+publishes broker metadata keyed by the browser's user-data dir. Later sessions
+find it and share it, so Chrome's "Allow remote debugging?" dialog appears once
+per browser, not once per session. When Chrome restarts on a new DevTools port
+the host exits and the next request starts a fresh one; the bridge replays the
+session's `initialize`, so the MCP host never sees a dead server. See
+[`docs/user-browser.md`](../user-browser.md).
+
 ## Legacy single-owner explicit preset
 
 Use this only when exactly one MCP host/session will use the generated config:
