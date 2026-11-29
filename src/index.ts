@@ -1038,12 +1038,21 @@ program
       // whatever the OS assigned. Loopback-only and same-user, like auto-elect.
       const httpPort = parseInt(process.env.OPENCHROME_HTTP_PORT || '', 10) || 0;
       const httpHost = '127.0.0.1';
+      // The host drives the user's signed-in browser, so its endpoint never
+      // runs without a bearer token. Without a configured token it mints one
+      // and stores it owner-only next to the discovery metadata; sessions
+      // read it from there. Only an explicit opt-out disables auth.
+      const { generateBrowserHostToken, writeBrowserHostToken, removeBrowserHostToken } = await import('./chrome/browser-host');
+      const hostToken = authToken ?? generateBrowserHostToken();
+      const hostTokenFile = writeBrowserHostToken(browserHost.location.userDataDir, hostToken);
+      process.on('exit', () => removeBrowserHostToken(browserHost!.location.userDataDir));
+      if (!authToken) console.error(`[openchrome] Bearer token authentication: enabled (generated; stored owner-only at ${hostTokenFile})`);
       const { HTTPTransport } = require('./transports/http');
       const httpTrans = new HTTPTransport(
         httpPort,
         httpHost,
-        authToken,
-        { ...(apiKeyStore ? { apiKeyStore } : {}), allowUnauthenticatedHttp: allowUnauthenticatedHttp || !authToken },
+        hostToken,
+        { ...(apiKeyStore ? { apiKeyStore } : {}), allowUnauthenticatedHttp: explicitAllowUnauthenticatedHttp },
       ) as import('./transports/http').HTTPTransport;
       httpTransport = httpTrans;
       server.start(httpTrans);

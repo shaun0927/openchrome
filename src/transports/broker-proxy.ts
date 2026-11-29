@@ -136,7 +136,7 @@ export interface BrokerProxyOptions {
    * succeeds, `tools/list` offers one connect/retry tool, and every other
    * request gets a JSON-RPC error carrying the resolver's remediation.
    */
-  brokerResolver?: () => Promise<BrokerMetadata>;
+  brokerResolver?: () => Promise<BrokerMetadata & { authToken?: string }>;
   /** Turn a resolver failure into the message/data the host sees. */
   describeResolveFailure?: (err: unknown) => BrokerResolveFailure;
   /** Observe (re)binding to a broker (logging/tests). */
@@ -161,7 +161,9 @@ export class BrokerProxyStdioBridge {
   private readonly onBrokerLost: () => void;
   private readonly readBrokerMetadataImpl: (port: number, userDataDir: string) => BrokerMetadata | null;
   private readonly isPidAliveImpl: (pid: number) => boolean;
-  private readonly brokerResolver?: () => Promise<BrokerMetadata>;
+  private readonly brokerResolver?: () => Promise<BrokerMetadata & { authToken?: string }>;
+  /** Token the current broker handed over through the resolver; wins over the static one. */
+  private brokerAuthToken?: string;
   private readonly describeResolveFailure: (err: unknown) => BrokerResolveFailure;
   private readonly onBrokerBound?: (broker: BrokerMetadata, previous: BrokerMetadata | null) => void;
   private readonly exit: (code: number) => void;
@@ -238,7 +240,8 @@ export class BrokerProxyStdioBridge {
   private brokerHeaders(): Record<string, string> {
     const headers: Record<string, string> = { [BROKER_CLIENT_ID_HEADER]: this.clientId };
     if (this.tenantId) headers['X-Tenant-Id'] = this.tenantId;
-    if (this.authToken) headers.Authorization = `Bearer ${this.authToken}`;
+    const token = this.brokerAuthToken ?? this.authToken;
+    if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
   }
 
@@ -380,10 +383,11 @@ export class BrokerProxyStdioBridge {
     this.close();
   }
 
-  private bindBroker(broker: BrokerMetadata): void {
+  private bindBroker(broker: BrokerMetadata & { authToken?: string }): void {
     const previous = this.broker;
     const same = previous && previous.endpoint === broker.endpoint && previous.pid === broker.pid && !this.brokerLost;
     this.broker = broker;
+    this.brokerAuthToken = broker.authToken;
     this.brokerLost = false;
     if (!same) {
       this.mcpSessionId = undefined;

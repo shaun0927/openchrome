@@ -181,6 +181,31 @@ describe('BrokerProxyStdioBridge with a brokerResolver', () => {
     expect(out[out.length - 1]).toMatchObject({ id: 3, result: { session: 's-2' } });
   });
 
+  test('uses the token the resolver hands over and switches it on rebind', async () => {
+    const sent: Sent[] = [];
+    let aliveHost: BrokerMetadata | null = hostA;
+    const tokens: Record<string, string> = { [hostA.endpoint]: 'tok-a', [hostB.endpoint]: 'tok-b' };
+    const brokerFetch = fakeBrokerFetch('t', sent);
+    const fetchImpl = jest.fn(async (url: string, init: RequestInit) => {
+      if (url.startsWith(hostA.endpoint) && aliveHost !== hostA) throw new TypeError('ECONNREFUSED');
+      return brokerFetch(url, init);
+    });
+    const bridge = new BrokerProxyStdioBridge(null, {
+      authToken: 'static-token',
+      brokerResolver: async () => ({ ...aliveHost!, authToken: tokens[aliveHost!.endpoint] }),
+      readBrokerMetadataImpl: () => aliveHost,
+      isPidAliveImpl: (pid) => pid === aliveHost?.pid,
+      fetchImpl: fetchImpl as unknown as typeof fetch, legacyEventStream: false, write: () => undefined,
+    });
+    await bridge.forwardLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }));
+    expect(sent[0].headers.Authorization).toBe('Bearer tok-a');
+    aliveHost = hostB;
+    await bridge.forwardLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }));
+    const toB = sent.filter((s) => s.url === hostB.endpoint);
+    expect(toB.length).toBeGreaterThan(0);
+    expect(toB.every((s) => s.headers.Authorization === 'Bearer tok-b')).toBe(true);
+  });
+
   test('a 404 for a stale session starts a fresh session on the same host', async () => {
     const sent: Sent[] = [];
     const known = new Set<string>();

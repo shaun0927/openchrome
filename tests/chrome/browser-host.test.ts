@@ -13,9 +13,14 @@ import {
   BROWSER_HOST_FLAG,
   BROWSER_HOST_LOCK_PORT,
   browserHostLogPath,
+  browserHostTokenPath,
   ensureBrowserHost,
+  generateBrowserHostToken,
   hostServeArgs,
+  readBrowserHostToken,
+  removeBrowserHostToken,
   startBrowserHost,
+  writeBrowserHostToken,
 } from '../../src/chrome/browser-host';
 import { BrowserTargetError } from '../../src/chrome/browser-target';
 import { controllerLockKey } from '../../src/chrome/controller-lock';
@@ -46,6 +51,28 @@ describe('hostServeArgs', () => {
     expect(hostServeArgs(['--browser', 'user', '--all-tools'])).toEqual(['--browser', 'user', '--all-tools', BROWSER_HOST_FLAG]);
     expect(hostServeArgs(['--browser', 'user', BROWSER_HOST_FLAG])).toEqual(['--browser', 'user', BROWSER_HOST_FLAG]);
   });
+
+  it('keeps the bearer token off the host command line', () => {
+    expect(hostServeArgs(['--browser', 'user', '--auth-token', 's3cret', '--minimal'])).toEqual(['--browser', 'user', '--minimal', BROWSER_HOST_FLAG]);
+    expect(hostServeArgs(['--auth-token=s3cret', '--browser', 'user'])).toEqual(['--browser', 'user', BROWSER_HOST_FLAG]);
+  });
+});
+
+describe('browser host token file', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-host-token-'));
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('is stored owner-only next to the discovery metadata and round-trips', () => {
+    const token = generateBrowserHostToken();
+    expect(token.length).toBeGreaterThanOrEqual(40);
+    const file = writeBrowserHostToken(userDataDir, token, root);
+    expect(file).toBe(browserHostTokenPath(userDataDir, root));
+    expect(path.dirname(file)).toBe(root);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(readBrowserHostToken(userDataDir, root)).toBe(token);
+    removeBrowserHostToken(userDataDir, root);
+    expect(readBrowserHostToken(userDataDir, root)).toBeNull();
+  });
 });
 
 describe('browserHostLogPath', () => {
@@ -65,7 +92,8 @@ describe('startBrowserHost', () => {
     const logPath = tempLog();
 
     const result = await startBrowserHost(userDataDir, {
-      serveArgs: ['--browser', 'user'],
+      serveArgs: ['--browser', 'user', '--auth-token', 'from-cli'],
+      authToken: 'from-cli',
       entry: '/opt/openchrome/dist/index.js',
       spawnImpl,
       resolveLive,
@@ -76,11 +104,13 @@ describe('startBrowserHost', () => {
 
     expect(result).toBe(live);
     expect(spawnImpl).toHaveBeenCalledTimes(1);
-    const [command, args, options] = spawnImpl.mock.calls[0] as unknown as [string, string[], { detached: boolean; stdio: unknown[] }];
+    const [command, args, options] = spawnImpl.mock.calls[0] as unknown as [string, string[], { detached: boolean; stdio: unknown[]; env: Record<string, string> }];
     expect(command).toBe(process.execPath);
     expect(args).toEqual(['/opt/openchrome/dist/index.js', 'serve', '--browser', 'user', BROWSER_HOST_FLAG]);
+    expect(options.env.OPENCHROME_AUTH_TOKEN).toBe('from-cli');
     expect(options.detached).toBe(true);
     expect(options.stdio[0]).toBe('ignore');
+    expect(fs.statSync(logPath).mode & 0o777).toBe(0o600);
     expect(child.unref).toHaveBeenCalled();
     expect(resolveLive).toHaveBeenCalledWith(BROWSER_HOST_LOCK_PORT, userDataDir);
   });

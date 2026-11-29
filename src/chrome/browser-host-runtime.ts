@@ -8,7 +8,7 @@ import type { BrokerMetadata } from '../broker/discovery';
 import { BrokerProxyStdioBridge } from '../transports/broker-proxy';
 import { AutoConnectError, discoverActiveDevToolsPort } from './auto-connect';
 import { pinAttachUserDataDir, setAutoConnectState } from './auto-connect-state';
-import { ensureBrowserHost, BROWSER_HOST_LOCK_PORT } from './browser-host';
+import { ensureBrowserHost, readBrowserHostToken, BROWSER_HOST_LOCK_PORT } from './browser-host';
 import {
   ensureUserBrowserEndpoint,
   formatBrowserTargetError,
@@ -34,26 +34,35 @@ export interface BrowserHostClientOptions {
   authToken?: string;
   /** Test seams. */
   ensureEndpoint?: (location: UserBrowserLocation) => Promise<UserBrowserEndpoint>;
-  ensureHost?: (userDataDir: string, serveArgs: string[]) => Promise<BrokerMetadata>;
-  bridgeFactory?: (resolver: () => Promise<BrokerMetadata>, authToken?: string) => Pick<BrokerProxyStdioBridge, 'start' | 'warmUp'>;
+  ensureHost?: (userDataDir: string, serveArgs: string[], authToken?: string) => Promise<BrokerMetadata>;
+  readHostToken?: (userDataDir: string) => string | null;
+  bridgeFactory?: (resolver: () => Promise<BrowserHostBroker>, authToken?: string) => Pick<BrokerProxyStdioBridge, 'start' | 'warmUp'>;
   installParentWatcherImpl?: typeof installParentWatcher;
   log?: (message: string) => void;
 }
 
+/** A browser host plus the bearer token its sessions must present. */
+export type BrowserHostBroker = BrokerMetadata & { authToken?: string };
+
 /**
  * Build the broker resolver a `--browser` stdio session uses: make the browser
- * reachable (starting Chrome if needed), then find or start its shared host.
+ * reachable (starting Chrome if needed), find or start its shared host, and
+ * pick up the host's token from its owner-only token file.
  */
-export function createBrowserHostResolver(options: BrowserHostClientOptions): () => Promise<BrokerMetadata> {
+export function createBrowserHostResolver(options: BrowserHostClientOptions): () => Promise<BrowserHostBroker> {
   const ensureEndpoint = options.ensureEndpoint ?? ((location: UserBrowserLocation) => ensureUserBrowserEndpoint(location));
-  const ensureHost = options.ensureHost ?? ((userDataDir: string, serveArgs: string[]) => ensureBrowserHost(userDataDir, { serveArgs }));
+  const ensureHost = options.ensureHost
+    ?? ((userDataDir: string, serveArgs: string[], authToken?: string) => ensureBrowserHost(userDataDir, { serveArgs, authToken }));
+  const readHostToken = options.readHostToken ?? ((userDataDir: string) => readBrowserHostToken(userDataDir));
   const log = options.log ?? ((message: string) => console.error(message));
   return async () => {
     const endpoint = await ensureEndpoint(options.location);
     if (endpoint.launched) log(`[openchrome] Started Chrome for ${options.location.userDataDir}`);
-    const host = await ensureHost(options.location.userDataDir, options.serveArgs);
+    const host = await ensureHost(options.location.userDataDir, options.serveArgs, options.authToken);
+    const authToken = readHostToken(options.location.userDataDir) ?? options.authToken;
+    if (!authToken) log('[openchrome] --browser: no token file for the browser host; requests will be sent unauthenticated.');
     log(`[openchrome] --browser: forwarding to browser host ${host.endpoint} (pid ${host.pid})`);
-    return host;
+    return { ...host, authToken };
   };
 }
 

@@ -79,6 +79,18 @@ Tabs the user opened are visible to the host (`OPENCHROME_USER_TABS=1` is the
 default for `--browser`). Set `OPENCHROME_USER_TABS=0` in the host's
 environment to limit sessions to the tabs OpenChrome created.
 
+## Host security
+
+The host listens on loopback only and always requires a bearer token. With
+no `--auth-token` / `OPENCHROME_AUTH_TOKEN`, it generates one and stores it
+owner-only (mode 0600) as `~/.openchrome/brokers/<key>.token`; sessions read
+it from there, so nothing has to be shared between MCP hosts by hand. A
+configured token is stored the same way and is handed to the host through
+its environment, never on its command line. The host log under
+`~/.openchrome/logs/` is created owner-only as well. Only
+`--allow-unauthenticated-http` (or `OPENCHROME_ALLOW_UNAUTHENTICATED_HTTP=1`)
+disables the check.
+
 ## Host lifetime
 
 The host exits on its own when:

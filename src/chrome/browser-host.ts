@@ -20,7 +20,8 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { resolveLiveBrokerMetadata, type BrokerMetadata } from '../broker/discovery';
+import * as crypto from 'crypto';
+import { getBrokerRegistryDir, resolveLiveBrokerMetadata, type BrokerMetadata } from '../broker/discovery';
 import { controllerLockKey } from './controller-lock';
 import { BrowserTargetError } from './browser-target';
 
@@ -55,6 +56,8 @@ export interface BrowserHostStartOptions {
   serveArgs: string[];
   /** Script that implements `serve` (default: the running entrypoint). */
   entry?: string;
+  /** Bearer token the host must use; handed over in its environment, never on argv. */
+  authToken?: string;
   waitMs?: number;
   logPath?: string;
   spawnImpl?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
@@ -65,10 +68,57 @@ export interface BrowserHostStartOptions {
 }
 
 /** Drop flags that only make sense for the proxying session. */
+/** Where a host stores the bearer token its sessions must present (owner-only file). */
+export function browserHostTokenPath(userDataDir: string, rootDir?: string): string {
+  return path.join(getBrokerRegistryDir(rootDir), `${controllerLockKey(BROWSER_HOST_LOCK_PORT, userDataDir)}.token`);
+}
+
+export function generateBrowserHostToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+/**
+ * Persist the host's token for same-user sessions. The file is created
+ * owner-read/write only, so another local account cannot drive the browser
+ * through the host's loopback endpoint.
+ */
+export function writeBrowserHostToken(userDataDir: string, token: string, rootDir?: string): string {
+  const file = browserHostTokenPath(userDataDir, rootDir);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, token, { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+  return file;
+}
+
+export function readBrowserHostToken(userDataDir: string, rootDir?: string): string | null {
+  try {
+    const token = fs.readFileSync(browserHostTokenPath(userDataDir, rootDir), 'utf8').trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+export function removeBrowserHostToken(userDataDir: string, rootDir?: string): void {
+  try {
+    fs.unlinkSync(browserHostTokenPath(userDataDir, rootDir));
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * The host's serve arguments: the session's own flags plus the host flag.
+ * `--auth-token` is removed so the secret never appears on the host's
+ * command line; it travels in the environment instead.
+ */
 export function hostServeArgs(serveArgs: string[]): string[] {
   const out: string[] = [];
-  for (const arg of serveArgs) {
+  for (let i = 0; i < serveArgs.length; i++) {
+    const arg = serveArgs[i];
     if (arg === BROWSER_HOST_FLAG) continue;
+    if (arg === '--auth-token') { i++; continue; }
+    if (arg.startsWith('--auth-token=')) continue;
     out.push(arg);
   }
   out.push(BROWSER_HOST_FLAG);
@@ -108,15 +158,20 @@ export async function startBrowserHost(userDataDir: string, options: BrowserHost
   const log = options.log ?? ((message: string) => console.error(message));
   const waitMs = options.waitMs ?? DEFAULT_START_WAIT_MS;
 
-  fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  const logFd = fs.openSync(logPath, 'a');
+  // The log carries connection diagnostics for the user's browser: owner-only.
+  fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+  const logFd = fs.openSync(logPath, 'a', 0o600);
   let child: ChildProcess;
   try {
     const args = [entry, 'serve', ...hostServeArgs(options.serveArgs)];
     child = spawnImpl(process.execPath, args, {
       detached: true,
       stdio: ['ignore', logFd, logFd],
-      env: { ...process.env, OPENCHROME_BROWSER_HOST_STARTED_BY: String(process.pid) },
+      env: {
+        ...process.env,
+        ...(options.authToken ? { OPENCHROME_AUTH_TOKEN: options.authToken } : {}),
+        OPENCHROME_BROWSER_HOST_STARTED_BY: String(process.pid),
+      },
     });
   } catch (err) {
     fs.closeSync(logFd);

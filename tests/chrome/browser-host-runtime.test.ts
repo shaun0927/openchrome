@@ -26,20 +26,37 @@ const host: BrokerMetadata = {
 };
 
 describe('createBrowserHostResolver', () => {
-  it('makes the browser reachable, then finds or starts the host', async () => {
+  it('makes the browser reachable, then finds or starts the host, then reads its token', async () => {
     const order: string[] = [];
     const resolver = createBrowserHostResolver({
       spec: { kind: 'user', channel: 'stable' },
       location,
       serveArgs: ['--browser', 'user'],
+      authToken: 'own-token',
       ensureEndpoint: async () => { order.push('endpoint'); return { ...endpoint, launched: true }; },
-      ensureHost: async (dir, args) => { order.push(`host:${dir}:${args.join(' ')}`); return host; },
+      ensureHost: async (dir, args, token) => { order.push(`host:${dir}:${args.join(' ')}:${token}`); return host; },
+      readHostToken: () => { order.push('token'); return 'host-token'; },
       log: (m) => order.push(`log:${m}`),
     });
-    await expect(resolver()).resolves.toBe(host);
+    await expect(resolver()).resolves.toEqual({ ...host, authToken: 'host-token' });
     expect(order[0]).toBe('endpoint');
-    expect(order).toContain(`host:${location.userDataDir}:--browser user`);
+    expect(order).toContain(`host:${location.userDataDir}:--browser user:own-token`);
+    expect(order.indexOf('token')).toBeGreaterThan(order.findIndex((l) => l.startsWith('host:')));
     expect(order.some((l) => l.includes('Started Chrome'))).toBe(true);
+  });
+
+  it('falls back to the session token when the host has no token file', async () => {
+    const resolver = createBrowserHostResolver({
+      spec: { kind: 'user', channel: 'stable' },
+      location,
+      serveArgs: [],
+      authToken: 'own-token',
+      ensureEndpoint: async () => endpoint,
+      ensureHost: async () => host,
+      readHostToken: () => null,
+      log: () => undefined,
+    });
+    await expect(resolver()).resolves.toMatchObject({ authToken: 'own-token' });
   });
 
   it('propagates endpoint failures without starting a host', async () => {

@@ -849,7 +849,7 @@ export class CDPClient {
         : connectTimeoutMs;
       if (awaitsConsent) {
         console.error(
-          `[CDPClient] Connecting to your Chrome on port ${this.port} (${instance.wsEndpoint}) — click "Allow" in its ` +
+          `[CDPClient] Connecting to your Chrome on port ${this.port} — click "Allow" in its ` +
             `"Allow remote debugging?" dialog (waiting up to ${Math.round(wsTimeoutMs / 1000)}s).`,
         );
         if (attempt === 1) {
