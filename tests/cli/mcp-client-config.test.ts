@@ -1,5 +1,11 @@
 import {
   formatCodexMCPServerConfigSnippet,
+  formatGrokMCPServerConfigSnippet,
+  getClientLabel,
+  getGrokRemoveCommand,
+  getGrokServerConfig,
+  getGrokSetupCommand,
+  getSupportedMCPClients,
   formatMCPServerConfigSnippet,
   getClaudeManualServerConfig,
   getClaudeSetupCommand,
@@ -245,5 +251,36 @@ describe('cli/mcp-client-config', () => {
     expect(isSupportedMCPClient('claude')).toBe(true);
     expect(isSupportedMCPClient('codex')).toBe(true);
     expect(isSupportedMCPClient('cursor')).toBe(false);
+  });
+
+  describe('Grok Build client', () => {
+    test('grok is a supported automated-setup client', () => {
+      expect(isSupportedMCPClient('grok')).toBe(true);
+      expect(getSupportedMCPClients()).toContain('grok');
+      expect(getClientLabel('grok')).toBe('Grok Build');
+    });
+
+    test('getGrokSetupCommand registers a user-scope stdio server by default', () => {
+      expect(getGrokSetupCommand()).toEqual([
+        'mcp', 'add', 'openchrome', '--', 'openchrome', 'serve', '--auto-launch', '--auto-elect', '--minimal',
+      ]);
+    });
+
+    test('getGrokSetupCommand passes --scope project before the server name', () => {
+      expect(getGrokSetupCommand('project', { port: 9333 })).toEqual([
+        'mcp', 'add', '--scope', 'project', 'openchrome', '--',
+        'openchrome', 'serve', '--auto-launch', '--auto-elect', '--minimal', '--port', '9333',
+      ]);
+      expect(getGrokRemoveCommand('project')).toEqual(['mcp', 'remove', '--scope', 'project', 'openchrome']);
+      expect(getGrokRemoveCommand()).toEqual(['mcp', 'remove', '--scope', 'user', 'openchrome']);
+    });
+
+    test('formatGrokMCPServerConfigSnippet emits a ~/.grok/config.toml block', () => {
+      expect(formatGrokMCPServerConfigSnippet('openchrome', getGrokServerConfig())).toBe([
+        '[mcp_servers.openchrome]',
+        'command = "openchrome"',
+        'args = ["serve", "--auto-launch", "--auto-elect", "--minimal"]',
+      ].join('\n'));
+    });
   });
 });

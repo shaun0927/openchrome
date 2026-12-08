@@ -1,4 +1,4 @@
-export type SupportedMCPClient = 'claude' | 'codex' | 'opencode';
+export type SupportedMCPClient = 'claude' | 'codex' | 'opencode' | 'grok';
 export type SetupScope = 'user' | 'project';
 
 export type TopologyPreset = 'auto-elect' | 'single-owner' | 'broker-owner' | 'broker-client' | 'isolated' | 'ci-headless' | 'dev-profile';
@@ -40,7 +40,7 @@ export interface OpenCodeConfigDocument {
   [key: string]: unknown;
 }
 
-const SUPPORTED_CLIENTS: SupportedMCPClient[] = ['claude', 'codex', 'opencode'];
+const SUPPORTED_CLIENTS: SupportedMCPClient[] = ['claude', 'codex', 'opencode', 'grok'];
 
 export function getSupportedMCPClients(): SupportedMCPClient[] {
   return [...SUPPORTED_CLIENTS];
@@ -58,6 +58,8 @@ export function getClientLabel(client: SupportedMCPClient): string {
       return 'Codex CLI';
     case 'opencode':
       return 'OpenCode';
+    case 'grok':
+      return 'Grok Build';
   }
 }
 
@@ -159,6 +161,37 @@ export function formatCodexMCPServerConfigSnippet(serverName: string, serverConf
     `command = ${JSON.stringify(serverConfig.command)}`,
     `args = [${quotedArgs}]`,
   ].join('\n');
+}
+
+export function getGrokServerConfig(options: ServeArgOptions = {}): MCPServerConfig {
+  return {
+    command: 'openchrome',
+    args: getServeArgs(options),
+  };
+}
+
+/**
+ * Arguments for `grok mcp add`. Grok Build's CLI takes the server command after
+ * `--` and writes a `[mcp_servers.<name>]` block to ~/.grok/config.toml (user
+ * scope, default) or ./.grok/config.toml (`--scope project`).
+ */
+export function getGrokSetupCommand(scope: SetupScope = 'user', options: ServeArgOptions = {}): string[] {
+  const args = ['mcp', 'add'];
+  if (scope === 'project') args.push('--scope', 'project');
+  return [...args, 'openchrome', '--', 'openchrome', ...getServeArgs(options)];
+}
+
+/**
+ * `grok mcp remove` searches both scopes and refuses (exit 1) when a name exists
+ * in both, so always pin the scope we are about to re-register.
+ */
+export function getGrokRemoveCommand(scope: SetupScope = 'user'): string[] {
+  return ['mcp', 'remove', '--scope', scope, 'openchrome'];
+}
+
+/** Grok Build uses the same `[mcp_servers.<name>]` TOML shape as Codex CLI. */
+export function formatGrokMCPServerConfigSnippet(serverName: string, serverConfig: MCPServerConfig): string {
+  return formatCodexMCPServerConfigSnippet(serverName, serverConfig);
 }
 
 export function getClaudeManualServerConfig(options: ServeArgOptions = {}): MCPServerConfig {

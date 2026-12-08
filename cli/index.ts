@@ -31,6 +31,10 @@ import {
   getSupportedMCPClients,
   isSupportedMCPClient,
   upsertOpenCodeMCPServerConfig,
+  formatGrokMCPServerConfigSnippet,
+  getGrokRemoveCommand,
+  getGrokServerConfig,
+  getGrokSetupCommand,
 } from './mcp-client-config';
 import { getHostConfigMigrationNotice } from './mcp-config-diagnostics';
 import {
@@ -188,8 +192,8 @@ function printHostConfigMigrationNotice(label: string): void {
 
 program
   .command('setup')
-  .description('Automatically configure MCP server for Claude Code, Codex CLI, or OpenCode')
-  .option('--client <client>', 'Client to configure: "claude" (default), "codex", or "opencode"', 'claude')
+  .description('Automatically configure MCP server for Claude Code, Codex CLI, OpenCode, or Grok Build')
+  .option('--client <client>', 'Client to configure: "claude" (default), "codex", "opencode", or "grok"', 'claude')
   .option('--dashboard', 'Enable terminal dashboard')
   .option('--auto-launch', 'Auto-launch Chrome if not running (default: true)')
   .option('--port <port>', 'Chrome remote debugging port for generated serve args')
@@ -352,6 +356,53 @@ program
       return;
     }
 
+    if (client === 'grok') {
+      const grokServerConfig = getGrokServerConfig(serveArgOptions);
+      const grokConfigPath = scope === 'project' ? path.join('.grok', 'config.toml') : '~/.grok/config.toml';
+
+      try {
+        execFileSync('grok', ['--version'], { stdio: 'pipe' });
+      } catch {
+        console.error('❌ Grok Build CLI (grok) not found.');
+        console.error('   Install Grok Build first: https://docs.grok.com/build');
+        console.error(`   Or add this block to ${grokConfigPath} manually:`);
+        console.error(formatGrokMCPServerConfigSnippet('openchrome', grokServerConfig));
+        process.exit(1);
+      }
+
+      // Replace any previous registration in the target scope so reruns stay idempotent.
+      try {
+        execFileSync('grok', getGrokRemoveCommand(scope), { stdio: 'pipe' });
+      } catch {
+        // Ignore if not registered yet
+      }
+
+      console.log(`Running: grok mcp add openchrome (scope: ${scope})...`);
+
+      try {
+        execFileSync('grok', getGrokSetupCommand(scope, serveArgOptions), { stdio: 'inherit' });
+
+        console.log('\n✅ MCP server configured successfully!\n');
+        console.log(`Config file: ${grokConfigPath}`);
+        console.log('Updates: run "openchrome update --client grok"\n');
+        printHostConfigMigrationNotice('Grok Build');
+        console.log('\nNext steps:');
+        console.log('  1. Restart Grok Build (or start a new grok session)');
+        console.log('  2. Run "grok mcp doctor openchrome" to verify the connection');
+        console.log('  3. OpenChrome tools appear as openchrome__<tool>\n');
+        console.log('Installed MCP snippet:');
+        console.log(formatGrokMCPServerConfigSnippet('openchrome', grokServerConfig));
+      } catch (error) {
+        console.error('\n❌ Failed to configure MCP server for Grok Build.');
+        console.error(`   ${error instanceof Error ? error.message : String(error)}`);
+        console.error(`   You can manually add this to ${grokConfigPath}:`);
+        console.error(formatGrokMCPServerConfigSnippet('openchrome', grokServerConfig));
+        process.exit(1);
+      }
+
+      return;
+    }
+
     if (scope !== 'user') {
       console.warn('⚠️  Scope is not used for Codex CLI; configuring the user-level Codex MCP registry.');
     }
@@ -383,7 +434,7 @@ program
 program
   .command('config')
   .description('Print MCP configuration for a supported client')
-  .requiredOption('--client <client>', 'Client to generate config for: "claude", "codex", or "opencode"')
+  .requiredOption('--client <client>', 'Client to generate config for: "claude", "codex", "opencode", or "grok"')
   .option('--dashboard', 'Enable terminal dashboard')
   .option('--auto-launch', 'Auto-launch Chrome if not running (default: true)')
   .option('--port <port>', 'Chrome remote debugging port for generated serve args')
@@ -417,6 +468,11 @@ program
       return;
     }
 
+    if (options.client === 'grok') {
+      console.log(formatGrokMCPServerConfigSnippet('openchrome', getGrokServerConfig(serveArgOptions)));
+      return;
+    }
+
     if (options.client === 'opencode') {
       console.log(formatOpenCodeMCPServerConfigSnippet('openchrome', getOpenCodeServerConfig(serveArgOptions)));
       return;
@@ -429,7 +485,7 @@ program
   .command('update')
   .description('Update the globally installed OpenChrome package')
   .option('--no-setup', 'skip MCP client reconfiguration after updating')
-  .option('--client <client>', 'MCP client to reconfigure after updating (claude, codex, opencode)', 'claude')
+  .option('--client <client>', 'MCP client to reconfigure after updating (claude, codex, opencode, grok)', 'claude')
   .option('--scope <scope>', 'Claude Code scope to use during setup (user or project)', 'user')
   .action((options) => {
     const code = runUpdateCommand({
