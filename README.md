@@ -1,7 +1,7 @@
 # OpenChrome
 
 OpenChrome is a browser automation MCP server for controlling a real Chrome
-browser from Claude Code, Codex CLI, OpenCode, or any MCP client.
+browser from Claude Code, Codex CLI, OpenCode, Grok Build, or any MCP client.
 
 It ships as a Node CLI plus MCP runtime. Desktop apps, browser extensions,
 native-host installers, deployment templates, and release artifact builders are
@@ -22,6 +22,14 @@ For Claude Code:
 openchrome setup --client claude
 ```
 
+For Grok Build:
+
+```bash
+openchrome setup --client grok            # ~/.grok/config.toml
+openchrome setup --client grok -s project # ./.grok/config.toml
+grok mcp doctor openchrome
+```
+
 Restart the MCP host after setup so it reloads the generated configuration.
 
 ## Run
@@ -37,6 +45,7 @@ openchrome config --client codex
 ```
 
 Add the printed `[mcp_servers.openchrome]` block to `~/.codex/config.toml`.
+`openchrome config --client grok` prints the same block for `~/.grok/config.toml`.
 
 ## CLI
 
